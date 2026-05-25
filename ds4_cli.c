@@ -98,6 +98,8 @@ static void usage(FILE *fp) {
         "      Use the Metal graph backend. This is the normal fast path on macOS.\n"
         "  --cuda\n"
         "      Use the CUDA graph backend. This is the normal fast path on CUDA builds.\n"
+        "      Multi-GPU CUDA is controlled with DS4_CUDA_DEVICES=0,2 and\n"
+        "      DS4_CUDA_PLAN=single|layer; v1 uses host-staged PCIe copies, not P2P.\n"
         "  --cpu\n"
         "      Use the CPU reference/debug backend. Not recommended for normal inference.\n"
         "  --backend NAME\n"

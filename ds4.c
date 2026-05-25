@@ -1695,6 +1695,13 @@ static bool accelerator_cache_model_tensors(ds4_backend backend, const ds4_model
     if (getenv("DS4_CUDA_DIRECT_MODEL") != NULL) {
         return true;
     }
+    const char *cuda_plan = getenv("DS4_CUDA_PLAN");
+    if (cuda_plan && strcmp(cuda_plan, "layer") == 0 &&
+        getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL &&
+        getenv("DS4_CUDA_WEIGHT_CACHE") == NULL) {
+        fprintf(stderr, "ds4: CUDA layer placement skipping root startup model cache\n");
+        return true;
+    }
 
     const double t0 = now_sec();
     uint64_t cached = 0;
@@ -8997,6 +9004,18 @@ static ds4_gpu_tensor *metal_graph_alloc_kv_cache_tensor(bool managed, uint64_t 
     return managed ? ds4_gpu_tensor_alloc_managed(bytes) : ds4_gpu_tensor_alloc(bytes);
 }
 
+static bool metal_graph_layer_placement_enabled(void);
+
+static ds4_gpu_tensor *metal_graph_alloc_layer_tensor(
+        bool     managed,
+        int      logical_device,
+        uint64_t bytes) {
+    const bool layer_placement = metal_graph_layer_placement_enabled();
+    return managed && !layer_placement
+        ? ds4_gpu_tensor_alloc_managed(bytes)
+        : ds4_gpu_tensor_alloc_on(logical_device, bytes);
+}
+
 /* =========================================================================
  * Metal Diagnostic Dump Hooks.
  * =========================================================================
@@ -9125,17 +9144,200 @@ static bool metal_graph_needs_ffn_out(const ds4_gpu_graph *g, uint32_t il, uint3
 
 static bool metal_graph_ensure_ffn_out(ds4_gpu_graph *g) {
     if (!g->ffn_out) {
-        g->ffn_out = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+        const int device = ds4_gpu_tensor_device(g->shared_out);
+        g->ffn_out = ds4_gpu_tensor_alloc_on(device, (uint64_t)DS4_N_EMBD * sizeof(float));
     }
     return g->ffn_out != NULL;
 }
 
 static bool metal_graph_ensure_batch_ffn_out(ds4_gpu_graph *g) {
     if (!g->batch_ffn_out) {
-        g->batch_ffn_out = ds4_gpu_tensor_alloc((uint64_t)g->prefill_cap * DS4_N_EMBD * sizeof(float));
+        const int device = ds4_gpu_tensor_device(g->batch_shared_out);
+        g->batch_ffn_out = ds4_gpu_tensor_alloc_on(device, (uint64_t)g->prefill_cap * DS4_N_EMBD * sizeof(float));
     }
     return g->batch_ffn_out != NULL;
 }
+
+static ds4_gpu_tensor *metal_graph_tensor_row_view(
+        ds4_gpu_tensor *base,
+        uint32_t          row,
+        uint64_t          row_values);
+
+static bool metal_graph_move_tensor_to_device(
+        ds4_gpu_tensor **t,
+        int              logical_device,
+        const char      *name) {
+    if (!t || !*t) return true;
+    if (ds4_gpu_tensor_device(*t) == logical_device) return true;
+    if (ds4_gpu_tensor_copy_to_device(t, logical_device, *t) != 0) return true;
+    fprintf(stderr, "ds4: failed to move graph tensor %s to logical device %d\n",
+            name ? name : "unknown", logical_device);
+    return false;
+}
+
+static bool metal_graph_rebuild_hc_split_views(ds4_gpu_graph *g) {
+    ds4_gpu_tensor_free(g->hc_pre);
+    ds4_gpu_tensor_free(g->hc_post);
+    ds4_gpu_tensor_free(g->hc_comb);
+    g->hc_pre = ds4_gpu_tensor_view(g->hc_split, 0, (uint64_t)DS4_N_HC * sizeof(float));
+    g->hc_post = ds4_gpu_tensor_view(g->hc_split,
+                                       (uint64_t)DS4_N_HC * sizeof(float),
+                                       (uint64_t)DS4_N_HC * sizeof(float));
+    g->hc_comb = ds4_gpu_tensor_view(g->hc_split,
+                                       2ull * DS4_N_HC * sizeof(float),
+                                       (uint64_t)DS4_N_HC * DS4_N_HC * sizeof(float));
+    return g->hc_pre && g->hc_post && g->hc_comb;
+}
+
+#define DS4_MOVE_GRAPH_TENSOR(g, device, field) \
+    do { \
+        if (!metal_graph_move_tensor_to_device(&(g)->field, (device), #field)) return false; \
+    } while (0)
+
+static bool metal_graph_move_common_layer_scratch_to_device(
+        ds4_gpu_graph *g,
+        int            logical_device) {
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_kv_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_sc_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, attn_comp_stage);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_q);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_weights);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_scores);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_mask);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_selected);
+    DS4_MOVE_GRAPH_TENSOR(g, logical_device, directional_steering_dirs);
+    return ds4_gpu_set_current_device(logical_device) != 0;
+}
+
+static bool metal_graph_prepare_decode_layer_device(
+        ds4_gpu_graph *g,
+        uint32_t       il) {
+    const int device = ds4_gpu_layer_owner(il);
+    if (!metal_graph_move_common_layer_scratch_to_device(g, device)) return false;
+    DS4_MOVE_GRAPH_TENSOR(g, device, cur_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, flat_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, hc_mix);
+    if (ds4_gpu_tensor_device(g->hc_split) != device) {
+        if (!metal_graph_move_tensor_to_device(&g->hc_split, device, "hc_split") ||
+            !metal_graph_rebuild_hc_split_views(g)) {
+            return false;
+        }
+    }
+    DS4_MOVE_GRAPH_TENSOR(g, device, attn_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, device, attn_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, qr);
+    DS4_MOVE_GRAPH_TENSOR(g, device, qr_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, q);
+    DS4_MOVE_GRAPH_TENSOR(g, device, kv_raw);
+    DS4_MOVE_GRAPH_TENSOR(g, device, kv);
+    DS4_MOVE_GRAPH_TENSOR(g, device, heads);
+    DS4_MOVE_GRAPH_TENSOR(g, device, attn_low);
+    DS4_MOVE_GRAPH_TENSOR(g, device, attn_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, after_attn_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, shared_gate);
+    DS4_MOVE_GRAPH_TENSOR(g, device, shared_up);
+    DS4_MOVE_GRAPH_TENSOR(g, device, shared_mid);
+    DS4_MOVE_GRAPH_TENSOR(g, device, shared_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, router_logits);
+    DS4_MOVE_GRAPH_TENSOR(g, device, router_probs);
+    DS4_MOVE_GRAPH_TENSOR(g, device, router_selected);
+    DS4_MOVE_GRAPH_TENSOR(g, device, router_weights);
+    DS4_MOVE_GRAPH_TENSOR(g, device, routed_gate);
+    DS4_MOVE_GRAPH_TENSOR(g, device, routed_up);
+    DS4_MOVE_GRAPH_TENSOR(g, device, routed_mid);
+    DS4_MOVE_GRAPH_TENSOR(g, device, routed_down);
+    DS4_MOVE_GRAPH_TENSOR(g, device, routed_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, after_ffn_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_group_tmp);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_low_tmp);
+    return ds4_gpu_set_current_device(device) != 0;
+}
+
+static bool metal_graph_prepare_output_root_device(ds4_gpu_graph *g) {
+    const int root = ds4_gpu_tensor_device(g->logits);
+    if (root < 0) return false;
+    DS4_MOVE_GRAPH_TENSOR(g, root, cur_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, root, flat_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, root, output_pre);
+    DS4_MOVE_GRAPH_TENSOR(g, root, output_weights);
+    DS4_MOVE_GRAPH_TENSOR(g, root, output_embd);
+    DS4_MOVE_GRAPH_TENSOR(g, root, output_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, root, logits);
+    DS4_MOVE_GRAPH_TENSOR(g, root, comp_selected);
+    return ds4_gpu_set_current_device(root) != 0;
+}
+
+static bool metal_graph_prepare_prefill_layer_device(
+        ds4_gpu_graph *g,
+        uint32_t       il) {
+    const int device = ds4_gpu_layer_owner(il);
+    if (!metal_graph_move_common_layer_scratch_to_device(g, device)) return false;
+    DS4_MOVE_GRAPH_TENSOR(g, device, prefill_tokens);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_cur_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_next_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_flat_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_hc_mix);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_hc_split);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_qr);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_qr_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_q);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_kv_raw);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_kv);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_comp_kv);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_comp_sc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_indexer_q);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_indexer_weights);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_heads);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_low);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_group_tmp);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_low_tmp);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_after_attn_hc);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_cur);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_norm);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_gate);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_up);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_mid);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_logits);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_probs);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_selected);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_weights);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_gate);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_up);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_mid);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_down);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_out);
+    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_out);
+    return ds4_gpu_set_current_device(device) != 0;
+}
+
+static bool metal_graph_layer_placement_enabled(void) {
+    return ds4_gpu_layer_owner(0) != ds4_gpu_layer_owner((uint32_t)DS4_N_LAYER - 1u);
+}
+
+static bool metal_graph_copy_prefill_row_to_output_root(
+        ds4_gpu_graph *g,
+        uint32_t       row,
+        uint64_t       hc_dim) {
+    ds4_gpu_tensor *last_hc = metal_graph_tensor_row_view(g->batch_cur_hc, row, hc_dim);
+    bool ok = last_hc != NULL;
+    if (ok) {
+        const int root = ds4_gpu_tensor_device(g->logits);
+        ok = root >= 0 &&
+             ds4_gpu_tensor_copy_to_device(&g->cur_hc, root, last_hc) != 0 &&
+             metal_graph_prepare_output_root_device(g);
+    }
+    ds4_gpu_tensor_free(last_hc);
+    return ok;
+}
+
+#undef DS4_MOVE_GRAPH_TENSOR
 
 /* =========================================================================
  * Metal Release Graph Allocation.
@@ -9153,6 +9355,7 @@ static bool metal_graph_alloc_raw_cap(
         bool                    enable_mtp) {
     memset(g, 0, sizeof(*g));
     g->mtp_enabled = enable_mtp;
+    ds4_gpu_set_layer_count((uint32_t)DS4_N_LAYER);
     if (raw_cap == 0) raw_cap = 1;
     if (ctx_size == 0) ctx_size = raw_cap;
     if (prefill_cap == 0) prefill_cap = 1;
@@ -9244,25 +9447,28 @@ static bool metal_graph_alloc_raw_cap(
     g->kv = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HEAD_DIM * sizeof(float));
     bool state_init_ok = true;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        g->layer_raw_cache[il] = metal_graph_alloc_kv_cache_tensor(
+        const int layer_device = ds4_gpu_layer_owner(il);
+        g->layer_raw_cache[il] = metal_graph_alloc_layer_tensor(
                 managed_kv_cache,
+                layer_device,
                 (uint64_t)raw_cap * DS4_N_HEAD_DIM * sizeof(float));
         const uint32_t ratio = ds4_layer_compress_ratio(il);
         if (ratio != 0) {
             const uint32_t coff = ratio == 4 ? 2u : 1u;
             const uint64_t attn_width = (uint64_t)coff * DS4_N_HEAD_DIM;
             const uint64_t attn_rows = (uint64_t)coff * ratio;
-            g->layer_attn_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
+            g->layer_attn_comp_cache[il] = metal_graph_alloc_layer_tensor(
                     managed_kv_cache,
+                    layer_device,
                     (uint64_t)g->layer_comp_cap[il] * DS4_N_HEAD_DIM *
                     (DS4_GPU_ATTN_COMP_CACHE_F16 ? sizeof(uint16_t) : sizeof(float)));
-            g->layer_attn_state_kv[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
-            g->layer_attn_state_score[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
+            g->layer_attn_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
+            g->layer_attn_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
             if (enable_mtp) {
-                g->spec_attn_state_kv[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
-                g->spec_attn_state_score[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
-                g->spec_prefix1_attn_state_kv[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
-                g->spec_prefix1_attn_state_score[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
+                g->spec_attn_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
+                g->spec_attn_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
+                g->spec_prefix1_attn_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
+                g->spec_prefix1_attn_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, attn_width * attn_rows * sizeof(float));
             }
             if (g->layer_attn_state_kv[il]) {
                 state_init_ok = state_init_ok &&
@@ -9276,16 +9482,17 @@ static bool metal_graph_alloc_raw_cap(
             if (ratio == 4) {
                 const uint64_t index_width = (uint64_t)coff * DS4_N_INDEXER_HEAD_DIM;
                 const uint64_t index_rows = (uint64_t)coff * ratio;
-                g->layer_index_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
+                g->layer_index_comp_cache[il] = metal_graph_alloc_layer_tensor(
                         managed_kv_cache,
+                        layer_device,
                         (uint64_t)g->layer_comp_cap[il] * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
-                g->layer_index_state_kv[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
-                g->layer_index_state_score[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
+                g->layer_index_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
+                g->layer_index_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
                 if (enable_mtp) {
-                    g->spec_index_state_kv[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
-                    g->spec_index_state_score[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
-                    g->spec_prefix1_index_state_kv[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
-                    g->spec_prefix1_index_state_score[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
+                    g->spec_index_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
+                    g->spec_index_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
+                    g->spec_prefix1_index_state_kv[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
+                    g->spec_prefix1_index_state_score[il] = ds4_gpu_tensor_alloc_on(layer_device, index_width * index_rows * sizeof(float));
                 }
                 if (g->layer_index_state_kv[il]) {
                     state_init_ok = state_init_ok &&
@@ -11468,14 +11675,15 @@ static bool metal_graph_encode_token_raw_swa(
     const uint32_t raw_row = pos % g->raw_cap;
     const uint32_t n_raw = metal_graph_raw_span_for_batch(g, pos, 1);
 
-    bool ok = ds4_gpu_embed_token_hc_tensor(g->cur_hc,
-                                              model->map,
-                                              model->size,
-                                              weights->token_embd->abs_offset,
-                                              (uint32_t)weights->token_embd->dim[1],
-                                              (uint32_t)token,
-                                              DS4_N_EMBD,
-                                              DS4_N_HC) != 0;
+    bool ok = metal_graph_prepare_decode_layer_device(g, 0);
+    if (ok) ok = ds4_gpu_embed_token_hc_tensor(g->cur_hc,
+                                                 model->map,
+                                                 model->size,
+                                                 weights->token_embd->abs_offset,
+                                                 (uint32_t)weights->token_embd->dim[1],
+                                                 (uint32_t)token,
+                                                 DS4_N_EMBD,
+                                                 DS4_N_HC) != 0;
 
     /*
      * Start executing the prefix of the decode graph while the CPU is still
@@ -11493,7 +11701,8 @@ static bool metal_graph_encode_token_raw_swa(
     }
 
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
-        ok = metal_graph_encode_decode_layer(g,
+        ok = metal_graph_prepare_decode_layer_device(g, il);
+        if (ok) ok = metal_graph_encode_decode_layer(g,
                                              model,
                                              &weights->layer[il],
                                              il,
@@ -11506,13 +11715,19 @@ static bool metal_graph_encode_token_raw_swa(
         ds4_gpu_tensor *tmp = g->cur_hc;
         g->cur_hc = g->after_ffn_hc;
         g->after_ffn_hc = tmp;
-        if (ok && allow_split_flush && split_after_layers != 0 && il + 1u == split_after_layers) {
+        const bool layer_placement = metal_graph_layer_placement_enabled();
+        if (ok && layer_placement) {
+            ok = ds4_gpu_flush_commands() != 0 &&
+                 ds4_gpu_release_weight_cache() != 0;
+        }
+        if (ok && !layer_placement && allow_split_flush && split_after_layers != 0 && il + 1u == split_after_layers) {
             ok = ds4_gpu_flush_commands() != 0;
         }
     }
 
     if (ok && need_logits) {
-        ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
+        ok = metal_graph_prepare_output_root_device(g);
+        if (ok) ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
     }
     return ok;
 }
@@ -13973,8 +14188,11 @@ static bool metal_graph_prefill_layer_major(
      */
     const bool throttle = graph_power_throttle_enabled(g);
     const bool callback_split = display_progress != NULL && n_tokens >= 32;
+    const bool layer_placement =
+        ds4_gpu_layer_owner(0) != ds4_gpu_layer_owner((uint32_t)DS4_N_LAYER - 1u);
     const bool split_commands = split_profile || throttle || callback_split ||
-                                n_tokens > 2048 || imatrix != NULL;
+                                n_tokens > 2048 || imatrix != NULL ||
+                                layer_placement;
     const bool profile = getenv("DS4_METAL_GRAPH_PREFILL_PROFILE") != NULL || split_profile;
     const double t0 = profile ? now_sec() : 0.0;
     double encode_s = 0.0;
@@ -13990,7 +14208,8 @@ static bool metal_graph_prefill_layer_major(
                                                      n_tokens);
         if (ok) ok = ds4_gpu_begin_commands() != 0;
         for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
-            ok = metal_graph_encode_layer_batch(g,
+            ok = metal_graph_prepare_prefill_layer_device(g, il);
+            if (ok) ok = metal_graph_encode_layer_batch(g,
                                                 model,
                                                 &weights->layer[il],
                                                 il,
@@ -14016,23 +14235,16 @@ static bool metal_graph_prefill_layer_major(
                 output_row = (uint32_t)v;
             }
         }
-        ds4_gpu_tensor *saved_cur = g->cur_hc;
-        ds4_gpu_tensor *last_hc = NULL;
         if (ok && logits) {
-            last_hc = metal_graph_tensor_row_view(g->batch_cur_hc, output_row, hc_dim);
-            ok = last_hc != NULL;
+            ok = metal_graph_copy_prefill_row_to_output_root(g, output_row, hc_dim);
         }
         if (ok && logits) {
-            g->cur_hc = last_hc;
             ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
-            g->cur_hc = saved_cur;
         }
 
         const double t_encoded = profile ? now_sec() : 0.0;
         if (ok) ok = ds4_gpu_end_commands() != 0;
         const double t_done = profile ? now_sec() : 0.0;
-        g->cur_hc = saved_cur;
-        if (last_hc) ds4_gpu_tensor_free(last_hc);
         if (!ok) {
             if (ds4_gpu_synchronize() == 0) {
                 fprintf(stderr, "ds4: Metal synchronize after whole-prefill graph failure also failed\n");
@@ -14088,7 +14300,8 @@ static bool metal_graph_prefill_layer_major(
         double layer_elapsed = 0.0;
         if (split_profile) {
             const double t_attn0 = now_sec();
-            ok = ds4_gpu_begin_commands() != 0;
+            ok = metal_graph_prepare_prefill_layer_device(g, il);
+            if (ok) ok = ds4_gpu_begin_commands() != 0;
             if (ok) ok = metal_graph_encode_layer_attention_batch(g,
                                                                   model,
                                                                   &weights->layer[il],
@@ -14100,6 +14313,7 @@ static bool metal_graph_prefill_layer_major(
             const double t_attn_done = now_sec();
 
             const double t_ffn0 = now_sec();
+            if (ok) ok = ds4_gpu_set_current_device(ds4_gpu_layer_owner(il)) != 0;
             if (ok) ok = ds4_gpu_begin_commands() != 0;
             if (ok) ok = metal_graph_encode_layer_ffn_batch(g,
                                                             model,
@@ -14116,6 +14330,7 @@ static bool metal_graph_prefill_layer_major(
             if (ok) ok = ds4_gpu_end_commands() != 0;
             const double t_ffn_done = now_sec();
             if (ok && imatrix) ok = imatrix_collect_layer_batch(imatrix, g, il, (uint32_t)n_tokens);
+            if (ok && layer_placement) ok = ds4_gpu_release_weight_cache() != 0;
             layer_elapsed = (t_attn_done - t_attn0) + (t_ffn_done - t_ffn0);
 
             encode_s += (t_attn_encoded - t_attn0) + (t_ffn_encoded - t_ffn0);
@@ -14129,7 +14344,8 @@ static bool metal_graph_prefill_layer_major(
                     (t_ffn_done - t_ffn_encoded) * 1000.0);
         } else {
             const double t_chunk0 = (profile || throttle) ? now_sec() : 0.0;
-            ok = ds4_gpu_begin_commands() != 0;
+            ok = metal_graph_prepare_prefill_layer_device(g, il);
+            if (ok) ok = ds4_gpu_begin_commands() != 0;
             if (ok) ok = metal_graph_encode_layer_batch(g,
                                                         model,
                                                         &weights->layer[il],
@@ -14140,6 +14356,7 @@ static bool metal_graph_prefill_layer_major(
             if (ok) ok = ds4_gpu_end_commands() != 0;
             const double t_done = (profile || throttle) ? now_sec() : 0.0;
             if (ok && imatrix) ok = imatrix_collect_layer_batch(imatrix, g, il, (uint32_t)n_tokens);
+            if (ok && layer_placement) ok = ds4_gpu_release_weight_cache() != 0;
             layer_elapsed = t_done - t_chunk0;
             if (profile) {
                 encode_s += t_encoded - t_chunk0;
@@ -14181,26 +14398,17 @@ static bool metal_graph_prefill_layer_major(
             output_row = (uint32_t)v;
         }
     }
-    ds4_gpu_tensor *saved_cur = g->cur_hc;
-    ds4_gpu_tensor *last_hc = NULL;
-
     const double t_head0 = profile ? now_sec() : 0.0;
     if (logits) {
-        last_hc = metal_graph_tensor_row_view(g->batch_cur_hc,
-                                              output_row,
-                                              hc_dim);
-        ok = last_hc != NULL;
+        ok = metal_graph_copy_prefill_row_to_output_root(g, output_row, hc_dim);
     }
     if (ok && logits) {
-        g->cur_hc = last_hc;
         ok = ds4_gpu_begin_commands() != 0;
     }
     if (ok && logits) ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
     const double t_head_encoded = profile ? now_sec() : 0.0;
     if (ok && logits) ok = ds4_gpu_end_commands() != 0;
     const double t_head_done = profile ? now_sec() : 0.0;
-    g->cur_hc = saved_cur;
-    if (last_hc) ds4_gpu_tensor_free(last_hc);
     if (!ok) return false;
 
     const double t_before_read = profile ? now_sec() : 0.0;

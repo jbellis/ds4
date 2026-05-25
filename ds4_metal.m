@@ -4194,6 +4194,11 @@ ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
     }
 }
 
+ds4_gpu_tensor *ds4_gpu_tensor_alloc_on(int logical_device, uint64_t bytes) {
+    if (logical_device != 0) return NULL;
+    return ds4_gpu_tensor_alloc(bytes);
+}
+
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     return ds4_gpu_tensor_alloc(bytes);
 }
@@ -4253,10 +4258,27 @@ uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor) {
     return obj.bytes;
 }
 
+int ds4_gpu_tensor_device(const ds4_gpu_tensor *tensor) {
+    return tensor ? 0 : -1;
+}
+
 void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor) {
     if (!tensor) return NULL;
     DS4MetalTensor *obj = ds4_gpu_tensor_obj(tensor);
     return (uint8_t *)[obj.buffer contents] + obj.offset;
+}
+
+int ds4_gpu_tensor_copy_to_device(ds4_gpu_tensor **dst,
+                                  int logical_device,
+                                  const ds4_gpu_tensor *src) {
+    if (!dst || !src || logical_device != 0) return 0;
+    const uint64_t bytes = ds4_gpu_tensor_bytes(src);
+    if (!*dst || ds4_gpu_tensor_bytes(*dst) != bytes) {
+        ds4_gpu_tensor_free(*dst);
+        *dst = ds4_gpu_tensor_alloc(bytes);
+        if (!*dst) return 0;
+    }
+    return ds4_gpu_tensor_copy(*dst, 0, src, 0, bytes);
 }
 
 int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count) {
@@ -4445,6 +4467,23 @@ int ds4_gpu_synchronize(void) {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     if (!cb) return 0;
     return ds4_gpu_finish_command_buffer(cb, 1, "synchronize");
+}
+
+void ds4_gpu_set_layer_count(uint32_t n_layer) {
+    (void)n_layer;
+}
+
+int ds4_gpu_layer_owner(uint32_t layer_index) {
+    (void)layer_index;
+    return 0;
+}
+
+int ds4_gpu_set_current_device(int logical_device) {
+    return logical_device == 0;
+}
+
+int ds4_gpu_release_weight_cache(void) {
+    return 1;
 }
 
 void ds4_gpu_cleanup(void) {

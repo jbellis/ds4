@@ -3,7 +3,116 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
+
+static int check_device_copy_api(void) {
+    const float src_host[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float dst_host[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ds4_gpu_tensor *root = ds4_gpu_tensor_alloc_on(0, sizeof(src_host));
+    if (!root) {
+        fprintf(stderr, "device copy: failed to allocate root tensor\n");
+        return 1;
+    }
+    int rc = 1;
+    if (!ds4_gpu_tensor_write(root, 0, src_host, sizeof(src_host))) {
+        fprintf(stderr, "device copy: failed to write root tensor\n");
+        goto done;
+    }
+    if (ds4_gpu_tensor_device(root) != 0) {
+        fprintf(stderr, "device copy: root tensor has wrong logical device %d\n",
+                ds4_gpu_tensor_device(root));
+        goto done;
+    }
+
+    ds4_gpu_tensor *secondary = ds4_gpu_tensor_alloc_on(1, sizeof(src_host));
+    if (!secondary) {
+        fprintf(stderr, "cuda-regression: no logical device 1; skipping cross-device copy check\n");
+        rc = 0;
+        goto done;
+    }
+    if (ds4_gpu_tensor_device(secondary) != 1) {
+        fprintf(stderr, "device copy: secondary tensor has wrong logical device %d\n",
+                ds4_gpu_tensor_device(secondary));
+        goto done_secondary;
+    }
+    if (!ds4_gpu_tensor_copy(secondary, 0, root, 0, sizeof(src_host)) ||
+        !ds4_gpu_tensor_read(secondary, 0, dst_host, sizeof(dst_host))) {
+        fprintf(stderr, "device copy: staged root-to-secondary copy failed\n");
+        goto done_secondary;
+    }
+    for (size_t i = 0; i < 4; i++) {
+        if (dst_host[i] != src_host[i]) {
+            fprintf(stderr, "device copy: secondary mismatch at %zu got=%f expected=%f\n",
+                    i, (double)dst_host[i], (double)src_host[i]);
+            goto done_secondary;
+        }
+    }
+
+    ds4_gpu_tensor *copied = NULL;
+    if (!ds4_gpu_tensor_copy_to_device(&copied, 0, secondary) ||
+        ds4_gpu_tensor_device(copied) != 0 ||
+        !ds4_gpu_tensor_read(copied, 0, dst_host, sizeof(dst_host))) {
+        fprintf(stderr, "device copy: copy_to_device back to root failed\n");
+        ds4_gpu_tensor_free(copied);
+        goto done_secondary;
+    }
+    ds4_gpu_tensor_free(copied);
+    for (size_t i = 0; i < 4; i++) {
+        if (dst_host[i] != src_host[i]) {
+            fprintf(stderr, "device copy: root mismatch at %zu got=%f expected=%f\n",
+                    i, (double)dst_host[i], (double)src_host[i]);
+            goto done_secondary;
+        }
+    }
+
+    if (!ds4_gpu_tensor_copy_to_device(&secondary, 0, secondary) ||
+        ds4_gpu_tensor_device(secondary) != 0 ||
+        !ds4_gpu_tensor_read(secondary, 0, dst_host, sizeof(dst_host))) {
+        fprintf(stderr, "device copy: self-migration to root failed\n");
+        goto done_secondary;
+    }
+    for (size_t i = 0; i < 4; i++) {
+        if (dst_host[i] != src_host[i]) {
+            fprintf(stderr, "device copy: self-migration mismatch at %zu got=%f expected=%f\n",
+                    i, (double)dst_host[i], (double)src_host[i]);
+            goto done_secondary;
+        }
+    }
+    rc = 0;
+
+done_secondary:
+    ds4_gpu_tensor_free(secondary);
+done:
+    ds4_gpu_tensor_free(root);
+    return rc;
+}
+
+static int check_layer_owner_plan(void) {
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    if (!plan || strcmp(plan, "layer") != 0) return 0;
+
+    ds4_gpu_tensor *secondary = ds4_gpu_tensor_alloc_on(1, sizeof(float));
+    if (!secondary) {
+        fprintf(stderr, "cuda-regression: no logical device 1; skipping layer-owner check\n");
+        return 0;
+    }
+    ds4_gpu_tensor_free(secondary);
+
+    ds4_gpu_set_layer_count(43);
+    const int first_owner = ds4_gpu_layer_owner(0);
+    const int boundary_owner = ds4_gpu_layer_owner(22);
+    const int last_owner = ds4_gpu_layer_owner(42);
+    if (first_owner != 0 || boundary_owner != 1 || last_owner != 1) {
+        fprintf(stderr,
+                "layer-owner plan mismatch: layer0=%d layer22=%d layer42=%d\n",
+                first_owner,
+                boundary_owner,
+                last_owner);
+        return 1;
+    }
+    return 0;
+}
 
 static double monotonic_seconds(void) {
     struct timespec ts;
@@ -118,6 +227,7 @@ static int check_decode_attention_overflow_path(void) {
                                               n_raw,
                                               0,
                                               comp,
+                                              0,
                                               n_comp,
                                               NULL,
                                               0,
@@ -150,7 +260,9 @@ static int check_decode_attention_overflow_path(void) {
 
 int main(void) {
     if (!ds4_gpu_init()) return 1;
-    int rc = check_large_topk();
+    int rc = check_device_copy_api();
+    if (check_layer_owner_plan() != 0) rc = 1;
+    if (check_large_topk() != 0) rc = 1;
     if (check_decode_attention_overflow_path() != 0) rc = 1;
     ds4_gpu_cleanup();
     if (rc == 0) puts("cuda long-context regression: OK");
