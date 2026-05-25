@@ -47,6 +47,7 @@ void ds4_gpu_set_layer_count(uint32_t n_layer);
 int ds4_gpu_layer_owner(uint32_t layer_index);
 int ds4_gpu_set_current_device(int logical_device);
 int ds4_gpu_release_weight_cache(void);
+int ds4_gpu_release_transient_weight_cache(void);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);

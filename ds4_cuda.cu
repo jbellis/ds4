@@ -54,6 +54,14 @@ struct ds4_cuda_dev {
     int cublas_ready;
     void *tmp;
     uint64_t tmp_bytes;
+    char *sparse_moe_gate;
+    char *sparse_moe_up;
+    char *sparse_moe_down;
+    uint64_t sparse_moe_gate_bytes;
+    uint64_t sparse_moe_up_bytes;
+    uint64_t sparse_moe_down_bytes;
+    int32_t *sparse_moe_selected;
+    uint64_t sparse_moe_selected_bytes;
     cudaDeviceProp prop;
 };
 
@@ -132,6 +140,7 @@ struct cuda_model_range {
     uint64_t registered_bytes;
     int host_registered;
     int arena_allocated;
+    int transient;
 };
 
 struct cuda_model_arena {
@@ -139,6 +148,19 @@ struct cuda_model_arena {
     char *device_ptr;
     uint64_t bytes;
     uint64_t used;
+};
+
+struct cuda_sparse_moe_cache_entry {
+    int device;
+    const void *host_base;
+    uint64_t gate_offset;
+    uint64_t up_offset;
+    uint64_t down_offset;
+    uint64_t gate_bytes;
+    uint64_t down_bytes;
+    char *gate_ptr;
+    char *up_ptr;
+    char *down_ptr;
 };
 
 struct cuda_q8_f16_range {
@@ -171,6 +193,9 @@ static std::unordered_map<uint64_t, size_t> g_q8_f32_by_offset;
 static uint64_t g_model_range_bytes;
 static uint64_t g_q8_f16_bytes;
 static uint64_t g_q8_f32_bytes;
+static std::vector<cuda_sparse_moe_cache_entry> g_sparse_moe_cache;
+static std::unordered_map<uint64_t, size_t> g_sparse_moe_cache_by_key;
+static uint64_t g_sparse_moe_cache_bytes[DS4_CUDA_MAX_DEVICES];
 static int g_q8_f16_disabled_after_oom;
 static int g_q8_f16_budget_notice_printed;
 static uint64_t g_model_load_progress_next;
@@ -188,6 +213,14 @@ static const char *cuda_model_range_ptr_from_fd(
         uint64_t offset,
         uint64_t bytes,
         const char *what);
+
+static int cuda_model_range_transient_label(const char *what) {
+    return what &&
+           (strcmp(what, "moe_gate") == 0 ||
+            strcmp(what, "moe_up") == 0 ||
+            strcmp(what, "moe_down") == 0);
+}
+
 __global__ static void dequant_q8_0_to_f16_kernel(
         __half *out,
         const unsigned char *w,
@@ -251,9 +284,13 @@ static int cuda_mesh_current_logical_device(void) {
     return cuda_mesh_root();
 }
 
-static uint64_t cuda_cache_key(uint64_t offset) {
-    const uint64_t dev = (uint64_t)(uint32_t)cuda_mesh_current_logical_device();
+static uint64_t cuda_cache_key_for_device(int logical_device, uint64_t offset) {
+    const uint64_t dev = (uint64_t)(uint32_t)logical_device;
     return (dev << 56) ^ (offset & 0x00ffffffffffffffull);
+}
+
+static uint64_t cuda_cache_key(uint64_t offset) {
+    return cuda_cache_key_for_device(cuda_mesh_current_logical_device(), offset);
 }
 
 static int cuda_mesh_parse_devices(void) {
@@ -448,7 +485,7 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
             err = cudaHostGetDevicePointer(&reg_dev, (void *)reg_addr, 0);
             if (err == cudaSuccess && reg_dev) {
                 char *dev_ptr = (char *)reg_dev + reg_delta;
-                g_model_ranges.push_back({device, model_map, offset, bytes, dev_ptr, (void *)reg_addr, (char *)reg_dev, reg_bytes, 1, 0});
+                g_model_ranges.push_back({device, model_map, offset, bytes, dev_ptr, (void *)reg_addr, (char *)reg_dev, reg_bytes, 1, 0, 0});
                 g_model_range_by_offset[key] = g_model_ranges.size() - 1u;
                 if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
                     fprintf(stderr, "ds4: CUDA mapped %s %.2f MiB\n",
@@ -492,7 +529,7 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
             return NULL;
         }
     }
-    g_model_ranges.push_back({device, model_map, offset, bytes, (char *)dev, NULL, NULL, 0, 0, 0});
+    g_model_ranges.push_back({device, model_map, offset, bytes, (char *)dev, NULL, NULL, 0, 0, 0, cuda_model_range_transient_label(what)});
     g_model_range_by_offset[key] = g_model_ranges.size() - 1u;
     g_model_range_bytes += bytes;
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
@@ -1227,7 +1264,21 @@ static const char *cuda_model_range_ptr_from_fd(
         return cuda_model_ptr(model_map, offset);
     }
 
-    char *dev = cuda_model_arena_alloc(bytes, what);
+    const int transient = cuda_model_range_transient_label(what);
+    char *dev = NULL;
+    if (transient) {
+        cudaError_t alloc_err = cudaMalloc(&dev, (size_t)bytes);
+        if (alloc_err != cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA transient model range alloc failed for %s (%.2f MiB): %s\n",
+                    what ? what : "weights",
+                    (double)bytes / 1048576.0,
+                    cudaGetErrorString(alloc_err));
+            (void)cudaGetLastError();
+            return NULL;
+        }
+    } else {
+        dev = cuda_model_arena_alloc(bytes, what);
+    }
     if (!dev) {
         if (getenv("DS4_CUDA_STRICT_WEIGHT_CACHE") != NULL) return NULL;
         if (g_model_hmm_direct || getenv("DS4_CUDA_DIRECT_MODEL") != NULL) {
@@ -1296,7 +1347,7 @@ static const char *cuda_model_range_ptr_from_fd(
     }
 
     const int device = cuda_mesh_current_logical_device();
-    g_model_ranges.push_back({device, model_map, offset, bytes, dev, NULL, NULL, 0, 0, 1});
+    g_model_ranges.push_back({device, model_map, offset, bytes, dev, NULL, NULL, 0, 0, transient ? 0 : 1, transient});
     g_model_range_by_offset[cuda_cache_key(offset)] = g_model_ranges.size() - 1u;
     g_model_range_bytes += bytes;
     cuda_model_load_progress_note(g_model_range_bytes);
@@ -1416,6 +1467,73 @@ static void cuda_model_range_release_all(void) {
     cuda_model_load_progress_reset();
 }
 
+static void cuda_model_range_release_transient(void) {
+    if (g_model_ranges.empty()) return;
+    std::vector<cuda_model_range> keep;
+    keep.reserve(g_model_ranges.size());
+    uint64_t released = 0;
+    for (const cuda_model_range &r : g_model_ranges) {
+        if (!r.transient) {
+            keep.push_back(r);
+            continue;
+        }
+        if (r.host_registered && r.registered_base) {
+            (void)cudaHostUnregister(r.registered_base);
+        } else if (r.device_ptr && !r.arena_allocated) {
+            if (g_mesh.initialized) (void)cuda_mesh_set_device(r.device, "transient model range free set device");
+            (void)cudaFree(r.device_ptr);
+        }
+        released += r.bytes;
+    }
+    if (released == 0) return;
+    g_model_ranges.swap(keep);
+    g_model_range_by_offset.clear();
+    for (size_t i = 0; i < g_model_ranges.size(); i++) {
+        const cuda_model_range &r = g_model_ranges[i];
+        g_model_range_by_offset[cuda_cache_key_for_device(r.device, r.offset)] = i;
+    }
+    g_model_range_bytes = released <= g_model_range_bytes ? g_model_range_bytes - released : 0;
+    if (g_mesh.initialized) (void)cuda_mesh_set_device(cuda_mesh_root(), "restore root after transient range free");
+}
+
+static void cuda_sparse_moe_release_all(void) {
+    if (!g_mesh.initialized) return;
+    for (const cuda_sparse_moe_cache_entry &e : g_sparse_moe_cache) {
+        (void)cuda_mesh_set_device(e.device, "sparse moe cache free set device");
+        if (e.gate_ptr) (void)cudaFree(e.gate_ptr);
+        if (e.up_ptr) (void)cudaFree(e.up_ptr);
+        if (e.down_ptr) (void)cudaFree(e.down_ptr);
+    }
+    g_sparse_moe_cache.clear();
+    g_sparse_moe_cache_by_key.clear();
+    memset(g_sparse_moe_cache_bytes, 0, sizeof(g_sparse_moe_cache_bytes));
+    for (int i = 0; i < g_mesh.ndev; i++) {
+        ds4_cuda_dev *d = &g_mesh.dev[i];
+        (void)cuda_mesh_set_device(i, "sparse moe free set device");
+        if (d->sparse_moe_gate) {
+            (void)cudaFree(d->sparse_moe_gate);
+            d->sparse_moe_gate = NULL;
+            d->sparse_moe_gate_bytes = 0;
+        }
+        if (d->sparse_moe_up) {
+            (void)cudaFree(d->sparse_moe_up);
+            d->sparse_moe_up = NULL;
+            d->sparse_moe_up_bytes = 0;
+        }
+        if (d->sparse_moe_down) {
+            (void)cudaFree(d->sparse_moe_down);
+            d->sparse_moe_down = NULL;
+            d->sparse_moe_down_bytes = 0;
+        }
+        if (d->sparse_moe_selected) {
+            (void)cudaFree(d->sparse_moe_selected);
+            d->sparse_moe_selected = NULL;
+            d->sparse_moe_selected_bytes = 0;
+        }
+    }
+    (void)cuda_mesh_set_device(cuda_mesh_root(), "restore root after sparse moe free");
+}
+
 static int cublas_ok(cublasStatus_t st, const char *what) {
     if (st == CUBLAS_STATUS_SUCCESS) return 1;
     fprintf(stderr, "ds4: cuBLAS %s failed: status %d\n", what, (int)st);
@@ -1474,6 +1592,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
+    cuda_sparse_moe_release_all();
     g_q8_f16_disabled_after_oom = 0;
     g_q8_f16_budget_notice_printed = 0;
     for (const cuda_q8_f32_range &r : g_q8_f32_ranges) {
@@ -1790,6 +1909,12 @@ extern "C" int ds4_gpu_release_weight_cache(void) {
     return 1;
 }
 
+extern "C" int ds4_gpu_release_transient_weight_cache(void) {
+    if (g_mesh.initialized && !ds4_gpu_synchronize()) return 0;
+    cuda_model_range_release_transient();
+    return 1;
+}
+
 static uint64_t cuda_env_gib(const char *name, uint64_t fallback) {
     const char *s = getenv(name);
     if (!s || !s[0]) return fallback;
@@ -1872,6 +1997,7 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
+    cuda_sparse_moe_release_all();
     g_q8_f16_disabled_after_oom = 0;
     g_q8_f16_budget_notice_printed = 0;
     for (const cuda_q8_f32_range &r : g_q8_f32_ranges) {
@@ -10340,6 +10466,451 @@ __global__ static void moe_down_f32_kernel(
     if (threadIdx.x == 0) down_out[(uint64_t)pair * out_dim + row] = partial[0];
 }
 
+static int cuda_layer_plan_enabled(void) {
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    return plan && strcmp(plan, "layer") == 0 && g_mesh.ndev > 1;
+}
+
+static int cuda_sparse_moe_ensure_char_buffer(
+        char **ptr,
+        uint64_t *cap,
+        uint64_t bytes,
+        const char *what) {
+    if (*cap >= bytes && *ptr) return 1;
+    if (*ptr) {
+        (void)cudaFree(*ptr);
+        *ptr = NULL;
+        *cap = 0;
+    }
+    if (bytes == 0) return 1;
+    void *dev = NULL;
+    cudaError_t err = cudaMalloc(&dev, (size_t)bytes);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE alloc failed for %s (%.2f MiB): %s\n",
+                what ? what : "buffer",
+                (double)bytes / 1048576.0,
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    *ptr = (char *)dev;
+    *cap = bytes;
+    return 1;
+}
+
+static int cuda_sparse_moe_ensure_i32_buffer(
+        int32_t **ptr,
+        uint64_t *cap,
+        uint64_t bytes,
+        const char *what) {
+    if (*cap >= bytes && *ptr) return 1;
+    if (*ptr) {
+        (void)cudaFree(*ptr);
+        *ptr = NULL;
+        *cap = 0;
+    }
+    if (bytes == 0) return 1;
+    void *dev = NULL;
+    cudaError_t err = cudaMalloc(&dev, (size_t)bytes);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE alloc failed for %s (%.2f MiB): %s\n",
+                what ? what : "buffer",
+                (double)bytes / 1048576.0,
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    *ptr = (int32_t *)dev;
+    *cap = bytes;
+    return 1;
+}
+
+static int cuda_sparse_moe_upload_model_slice(
+        char *dst,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t offset,
+        uint64_t bytes,
+        const char *what) {
+    if (!dst || !model_map || offset > model_size || bytes > model_size - offset) return 0;
+    if (bytes == 0) return 1;
+
+    if (g_model_fd >= 0) {
+        const uint64_t align = g_model_direct_align > 1 ? g_model_direct_align : 1;
+        const uint64_t stage_bytes = bytes + 2u * align;
+        if (!cuda_model_stage_pool_alloc(stage_bytes)) return 0;
+        const char *payload = NULL;
+        if (!cuda_model_stage_read(g_model_stage[0], g_model_stage_bytes,
+                                   offset, bytes, &payload)) {
+            fprintf(stderr, "ds4: CUDA sparse MoE read failed for %s at %.2f MiB: %s\n",
+                    what ? what : "weights",
+                    (double)offset / 1048576.0,
+                    strerror(errno));
+            return 0;
+        }
+        cudaError_t err = cudaMemcpy(dst, payload, (size_t)bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA sparse MoE upload failed for %s (%.2f MiB): %s\n",
+                    what ? what : "weights",
+                    (double)bytes / 1048576.0,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return 0;
+        }
+        cuda_model_drop_file_pages(offset, bytes);
+        cuda_model_discard_source_pages(model_map, model_size, offset, bytes);
+        return 1;
+    }
+
+    cudaError_t err = cudaMemcpy(dst,
+                                 (const char *)model_map + offset,
+                                 (size_t)bytes,
+                                 cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE upload failed for %s (%.2f MiB): %s\n",
+                what ? what : "weights",
+                (double)bytes / 1048576.0,
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+static uint64_t cuda_sparse_moe_cache_key(
+        int device,
+        const void *model_map,
+        uint64_t gate_offset) {
+    uint64_t x = (uint64_t)(uint32_t)device;
+    x = (x << 56) ^ (gate_offset & 0x00ffffffffffffffull);
+    x ^= ((uint64_t)(uintptr_t)model_map >> 4) * 0x9e3779b97f4a7c15ull;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t cuda_sparse_moe_cache_limit_bytes(int device) {
+    int present = 0;
+    const uint64_t env = cuda_parse_mib_env("DS4_CUDA_SPARSE_MOE_CACHE_MB", &present);
+    if (present) return env;
+    const uint64_t total = cuda_mesh_valid_device(device)
+        ? (uint64_t)g_mesh.dev[device].prop.totalGlobalMem
+        : 0;
+    if (total >= 40ull * 1073741824ull) return 24ull * 1073741824ull;
+    if (total >= 20ull * 1073741824ull) return 8ull * 1073741824ull;
+    return 0;
+}
+
+static int cuda_sparse_moe_cache_has_budget(int device, uint64_t bytes) {
+    if (!cuda_mesh_valid_device(device)) return 0;
+    const uint64_t limit = cuda_sparse_moe_cache_limit_bytes(device);
+    if (limit == 0) return 0;
+    if (g_sparse_moe_cache_bytes[device] > limit ||
+        bytes > limit - g_sparse_moe_cache_bytes[device]) {
+        return 0;
+    }
+    size_t free_b = 0;
+    size_t total_b = 0;
+    cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    int reserve_present = 0;
+    uint64_t reserve = cuda_parse_mib_env("DS4_CUDA_SPARSE_MOE_CACHE_RESERVE_MB",
+                                          &reserve_present);
+    if (!reserve_present) reserve = 4096ull * 1048576ull;
+    const uint64_t free_bytes = (uint64_t)free_b;
+    return bytes <= free_bytes && free_bytes - bytes >= reserve;
+}
+
+static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    const int device = cuda_mesh_current_logical_device();
+    const uint64_t key = cuda_sparse_moe_cache_key(device, model_map, gate_offset);
+    auto found = g_sparse_moe_cache_by_key.find(key);
+    if (found != g_sparse_moe_cache_by_key.end()) {
+        const cuda_sparse_moe_cache_entry &e = g_sparse_moe_cache[found->second];
+        if (e.device == device &&
+            e.host_base == model_map &&
+            e.gate_offset == gate_offset &&
+            e.up_offset == up_offset &&
+            e.down_offset == down_offset &&
+            e.gate_bytes == gate_expert_bytes &&
+            e.down_bytes == down_expert_bytes) {
+            return &e;
+        }
+    }
+
+    if (getenv("DS4_CUDA_SPARSE_MOE_NO_EXPERT_CACHE") != NULL) return NULL;
+    if (gate_expert_bytes > UINT64_MAX - gate_expert_bytes ||
+        gate_expert_bytes * 2u > UINT64_MAX - down_expert_bytes) {
+        return NULL;
+    }
+    const uint64_t entry_bytes = gate_expert_bytes * 2u + down_expert_bytes;
+    if (!cuda_sparse_moe_cache_has_budget(device, entry_bytes)) return NULL;
+
+    char *gate = NULL;
+    char *up = NULL;
+    char *down = NULL;
+    cudaError_t err = cudaMalloc(&gate, (size_t)gate_expert_bytes);
+    if (err == cudaSuccess) err = cudaMalloc(&up, (size_t)gate_expert_bytes);
+    if (err == cudaSuccess) err = cudaMalloc(&down, (size_t)down_expert_bytes);
+    if (err != cudaSuccess) {
+        if (gate) (void)cudaFree(gate);
+        if (up) (void)cudaFree(up);
+        if (down) (void)cudaFree(down);
+        (void)cudaGetLastError();
+        return NULL;
+    }
+    if (!cuda_sparse_moe_upload_model_slice(gate, model_map, model_size,
+                                            gate_offset, gate_expert_bytes,
+                                            "sparse moe cached gate") ||
+        !cuda_sparse_moe_upload_model_slice(up, model_map, model_size,
+                                            up_offset, gate_expert_bytes,
+                                            "sparse moe cached up") ||
+        !cuda_sparse_moe_upload_model_slice(down, model_map, model_size,
+                                            down_offset, down_expert_bytes,
+                                            "sparse moe cached down")) {
+        (void)cudaFree(gate);
+        (void)cudaFree(up);
+        (void)cudaFree(down);
+        return NULL;
+    }
+
+    cuda_sparse_moe_cache_entry e;
+    memset(&e, 0, sizeof(e));
+    e.device = device;
+    e.host_base = model_map;
+    e.gate_offset = gate_offset;
+    e.up_offset = up_offset;
+    e.down_offset = down_offset;
+    e.gate_bytes = gate_expert_bytes;
+    e.down_bytes = down_expert_bytes;
+    e.gate_ptr = gate;
+    e.up_ptr = up;
+    e.down_ptr = down;
+    g_sparse_moe_cache.push_back(e);
+    g_sparse_moe_cache_by_key[key] = g_sparse_moe_cache.size() - 1u;
+    g_sparse_moe_cache_bytes[device] += entry_bytes;
+    return &g_sparse_moe_cache.back();
+}
+
+static uint32_t cuda_sparse_moe_prefill_max_tokens(void) {
+    const char *env = getenv("DS4_CUDA_MOE_SPARSE_PREFILL_MAX_TOKENS");
+    if (!env || !env[0]) return 128u;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env) return 128u;
+    if (v > 4096ul) v = 4096ul;
+    return (uint32_t)v;
+}
+
+static uint32_t cuda_sparse_moe_max_density_pct(void) {
+    const char *env = getenv("DS4_CUDA_MOE_SPARSE_MAX_DENSITY_PCT");
+    if (!env || !env[0]) return 75u;
+    char *end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env) return 75u;
+    if (v > 100ul) v = 100ul;
+    return (uint32_t)v;
+}
+
+static int cuda_sparse_moe_prepare(
+        const char **gate_w,
+        const char **up_w,
+        const char **down_w,
+        ds4_gpu_tensor *packed_selected,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_total_expert,
+        uint32_t n_expert,
+        uint32_t n_tokens) {
+    if (!gate_w || !up_w || !down_w || !packed_selected || !selected ||
+        !model_map || n_expert == 0 || n_total_expert == 0 || n_tokens == 0) {
+        return 0;
+    }
+    if (!cuda_layer_plan_enabled() && getenv("DS4_CUDA_MOE_SPARSE") == NULL) return 0;
+    if (getenv("DS4_CUDA_MOE_NO_SPARSE") != NULL) return 0;
+    if (n_tokens == 1u && getenv("DS4_CUDA_MOE_NO_SPARSE_DECODE") != NULL) return 0;
+    if (n_tokens > 1u) {
+        if (getenv("DS4_CUDA_MOE_NO_SPARSE_PREFILL") != NULL) return 0;
+        if (n_tokens > cuda_sparse_moe_prefill_max_tokens()) return 0;
+    }
+    if (n_expert > 16u || n_total_expert > 512u) return 0;
+    if ((uint64_t)n_tokens > UINT64_MAX / n_expert) return 0;
+    const uint64_t pair_count = (uint64_t)n_tokens * n_expert;
+    if (pair_count > UINT32_MAX) return 0;
+    if (gate_expert_bytes > UINT64_MAX / n_total_expert ||
+        down_expert_bytes > UINT64_MAX / n_total_expert) {
+        return 0;
+    }
+    if (gate_offset > model_size || up_offset > model_size || down_offset > model_size ||
+        (uint64_t)n_total_expert * gate_expert_bytes > model_size - gate_offset ||
+        (uint64_t)n_total_expert * gate_expert_bytes > model_size - up_offset ||
+        (uint64_t)n_total_expert * down_expert_bytes > model_size - down_offset) {
+        return 0;
+    }
+
+    const int logical = cuda_mesh_current_logical_device();
+    if (!cuda_mesh_valid_device(logical)) return 0;
+    ds4_cuda_dev *d = &g_mesh.dev[logical];
+
+    std::vector<int32_t> host_selected((size_t)pair_count);
+    std::vector<int32_t> packed_host_selected((size_t)pair_count);
+    std::vector<int32_t> expert_to_packed((size_t)n_total_expert, -1);
+    std::vector<uint32_t> packed_experts;
+    packed_experts.reserve((size_t)n_total_expert);
+    cudaError_t err = cudaMemcpy(host_selected.data(),
+                                 selected->ptr,
+                                 (size_t)pair_count * sizeof(host_selected[0]),
+                                 cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE selected read failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+
+    for (uint64_t i = 0; i < pair_count; i++) {
+        int32_t expert_i = host_selected[(size_t)i];
+        if (expert_i < 0 || (uint32_t)expert_i >= n_total_expert) expert_i = 0;
+        int32_t packed = expert_to_packed[(size_t)expert_i];
+        if (packed < 0) {
+            packed = (int32_t)packed_experts.size();
+            expert_to_packed[(size_t)expert_i] = packed;
+            packed_experts.push_back((uint32_t)expert_i);
+        }
+        packed_host_selected[(size_t)i] = packed;
+    }
+
+    const uint32_t n_packed = (uint32_t)packed_experts.size();
+    if (n_packed == 0 || n_packed >= n_total_expert) return 0;
+    const uint32_t max_density = cuda_sparse_moe_max_density_pct();
+    if ((uint64_t)n_packed * 100ull > (uint64_t)n_total_expert * max_density) {
+        return 0;
+    }
+    if (gate_expert_bytes > UINT64_MAX / n_packed ||
+        down_expert_bytes > UINT64_MAX / n_packed) {
+        return 0;
+    }
+    const uint64_t gate_bytes = (uint64_t)n_packed * gate_expert_bytes;
+    const uint64_t down_bytes = (uint64_t)n_packed * down_expert_bytes;
+    if (!cuda_sparse_moe_ensure_char_buffer(&d->sparse_moe_gate,
+                                            &d->sparse_moe_gate_bytes,
+                                            gate_bytes,
+                                            "sparse moe gate") ||
+        !cuda_sparse_moe_ensure_char_buffer(&d->sparse_moe_up,
+                                            &d->sparse_moe_up_bytes,
+                                            gate_bytes,
+                                            "sparse moe up") ||
+        !cuda_sparse_moe_ensure_char_buffer(&d->sparse_moe_down,
+                                            &d->sparse_moe_down_bytes,
+                                            down_bytes,
+                                            "sparse moe down") ||
+        !cuda_sparse_moe_ensure_i32_buffer(&d->sparse_moe_selected,
+                                           &d->sparse_moe_selected_bytes,
+                                           pair_count * sizeof(int32_t),
+                                           "sparse moe selected")) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < n_packed; i++) {
+        const uint64_t expert = packed_experts[i];
+        const uint64_t expert_gate_offset = gate_offset + expert * gate_expert_bytes;
+        const uint64_t expert_up_offset = up_offset + expert * gate_expert_bytes;
+        const uint64_t expert_down_offset = down_offset + expert * down_expert_bytes;
+        const cuda_sparse_moe_cache_entry *cached =
+            cuda_sparse_moe_cache_get_or_load(model_map,
+                                              model_size,
+                                              expert_gate_offset,
+                                              expert_up_offset,
+                                              expert_down_offset,
+                                              gate_expert_bytes,
+                                              down_expert_bytes);
+        if (cached) {
+            cudaError_t err = cudaMemcpy(d->sparse_moe_gate + (uint64_t)i * gate_expert_bytes,
+                                         cached->gate_ptr,
+                                         (size_t)gate_expert_bytes,
+                                         cudaMemcpyDeviceToDevice);
+            if (err == cudaSuccess) {
+                err = cudaMemcpy(d->sparse_moe_up + (uint64_t)i * gate_expert_bytes,
+                                 cached->up_ptr,
+                                 (size_t)gate_expert_bytes,
+                                 cudaMemcpyDeviceToDevice);
+            }
+            if (err == cudaSuccess) {
+                err = cudaMemcpy(d->sparse_moe_down + (uint64_t)i * down_expert_bytes,
+                                 cached->down_ptr,
+                                 (size_t)down_expert_bytes,
+                                 cudaMemcpyDeviceToDevice);
+            }
+            if (err != cudaSuccess) {
+                fprintf(stderr, "ds4: CUDA sparse MoE cache copy failed: %s\n",
+                        cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                return 0;
+            }
+        } else {
+            if (!cuda_sparse_moe_upload_model_slice(d->sparse_moe_gate + (uint64_t)i * gate_expert_bytes,
+                                                    model_map,
+                                                    model_size,
+                                                    expert_gate_offset,
+                                                    gate_expert_bytes,
+                                                    "sparse moe gate") ||
+                !cuda_sparse_moe_upload_model_slice(d->sparse_moe_up + (uint64_t)i * gate_expert_bytes,
+                                                    model_map,
+                                                    model_size,
+                                                    expert_up_offset,
+                                                    gate_expert_bytes,
+                                                    "sparse moe up") ||
+                !cuda_sparse_moe_upload_model_slice(d->sparse_moe_down + (uint64_t)i * down_expert_bytes,
+                                                    model_map,
+                                                    model_size,
+                                                    expert_down_offset,
+                                                    down_expert_bytes,
+                                                    "sparse moe down")) {
+                return 0;
+            }
+        }
+    }
+
+    err = cudaMemcpy(d->sparse_moe_selected,
+                     packed_host_selected.data(),
+                     (size_t)pair_count * sizeof(packed_host_selected[0]),
+                     cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE selected upload failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+
+    *gate_w = d->sparse_moe_gate;
+    *up_w = d->sparse_moe_up;
+    *down_w = d->sparse_moe_down;
+    *packed_selected = *selected;
+    packed_selected->ptr = d->sparse_moe_selected;
+    packed_selected->bytes = pair_count * sizeof(int32_t);
+    packed_selected->device = logical;
+    packed_selected->is_view = 1;
+    packed_selected->owner = 0;
+    return 1;
+}
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -10391,9 +10962,32 @@ static int routed_moe_launch(
         down_bytes > model_size - down_offset) {
         return 0;
     }
-    const char *gate_w = cuda_model_range_ptr(model_map, gate_offset, gate_bytes, "moe_gate");
-    const char *up_w = cuda_model_range_ptr(model_map, up_offset, gate_bytes, "moe_up");
-    const char *down_w = cuda_model_range_ptr(model_map, down_offset, down_bytes, "moe_down");
+    const ds4_gpu_tensor *kernel_selected = selected;
+    ds4_gpu_tensor sparse_selected;
+    const char *gate_w = NULL;
+    const char *up_w = NULL;
+    const char *down_w = NULL;
+    if (cuda_sparse_moe_prepare(&gate_w,
+                                &up_w,
+                                &down_w,
+                                &sparse_selected,
+                                model_map,
+                                model_size,
+                                gate_offset,
+                                up_offset,
+                                down_offset,
+                                gate_expert_bytes,
+                                down_expert_bytes,
+                                selected,
+                                n_total_expert,
+                                n_expert,
+                                n_tokens)) {
+        kernel_selected = &sparse_selected;
+    } else {
+        gate_w = cuda_model_range_ptr(model_map, gate_offset, gate_bytes, "moe_gate");
+        up_w = cuda_model_range_ptr(model_map, up_offset, gate_bytes, "moe_up");
+        down_w = cuda_model_range_ptr(model_map, down_offset, down_bytes, "moe_down");
+    }
     if (!gate_w || !up_w || !down_w) return 0;
 
     int ok = 1;
@@ -10521,7 +11115,7 @@ static int routed_moe_launch(
                 if (ok) {
                     moe_count_sorted_pairs_kernel<<<(pair_count + 255u) / 256u, 256>>>(
                         counts,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         pair_count);
                     ok = cuda_ok(cudaGetLastError(), "routed_moe sorted count launch");
                 }
@@ -10533,7 +11127,7 @@ static int routed_moe_launch(
                     moe_scatter_sorted_pairs_kernel<<<(pair_count + 255u) / 256u, 256>>>(
                         sorted_pairs,
                         cursors,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         pair_count);
                     ok = cuda_ok(cudaGetLastError(), "routed_moe sorted scatter launch");
                 }
@@ -10612,7 +11206,7 @@ static int routed_moe_launch(
                     up_w,
                     xq,
                     sorted_pairs,
-                    (const int32_t *)selected->ptr,
+                    (const int32_t *)kernel_selected->ptr,
                     (const float *)weights->ptr,
                     gate_expert_bytes,
                     gate_row_bytes,
@@ -10630,7 +11224,7 @@ static int routed_moe_launch(
                     up_w,
                     xq,
                     sorted_pairs,
-                    (const int32_t *)selected->ptr,
+                    (const int32_t *)kernel_selected->ptr,
                     (const float *)weights->ptr,
                     gate_expert_bytes,
                     gate_row_bytes,
@@ -10648,7 +11242,7 @@ static int routed_moe_launch(
                         gate_w,
                         up_w,
                         xq,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         (const float *)weights->ptr,
                         gate_expert_bytes,
                         gate_row_bytes,
@@ -10665,7 +11259,7 @@ static int routed_moe_launch(
                         gate_w,
                         up_w,
                         xq,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         (const float *)weights->ptr,
                         gate_expert_bytes,
                         gate_row_bytes,
@@ -10682,7 +11276,7 @@ static int routed_moe_launch(
                         gate_w,
                         up_w,
                         xq,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         (const float *)weights->ptr,
                         gate_expert_bytes,
                         gate_row_bytes,
@@ -10720,7 +11314,7 @@ static int routed_moe_launch(
                         (float *)out->ptr,
                         down_w,
                         midq,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         down_expert_bytes,
                         down_row_bytes,
                         midq_blocks,
@@ -10730,7 +11324,7 @@ static int routed_moe_launch(
                         (float *)out->ptr,
                         down_w,
                         midq,
-                        (const int32_t *)selected->ptr,
+                        (const int32_t *)kernel_selected->ptr,
                         down_expert_bytes,
                         down_row_bytes,
                         midq_blocks,
@@ -10797,7 +11391,7 @@ static int routed_moe_launch(
                     down_w,
                     midq,
                     sorted_pairs,
-                    (const int32_t *)selected->ptr,
+                    (const int32_t *)kernel_selected->ptr,
                     down_expert_bytes,
                     down_row_bytes,
                     midq_blocks,
@@ -10810,7 +11404,7 @@ static int routed_moe_launch(
                     down_w,
                     midq,
                     sorted_pairs,
-                    (const int32_t *)selected->ptr,
+                    (const int32_t *)kernel_selected->ptr,
                     down_expert_bytes,
                     down_row_bytes,
                     midq_blocks,
@@ -10821,7 +11415,7 @@ static int routed_moe_launch(
                     (float *)down->ptr,
                     down_w,
                     midq,
-                    (const int32_t *)selected->ptr,
+                    (const int32_t *)kernel_selected->ptr,
                     down_expert_bytes,
                     down_row_bytes,
                     midq_blocks,
@@ -10865,7 +11459,7 @@ static int routed_moe_launch(
             gate_w,
             up_w,
             (const float *)x->ptr,
-            (const int32_t *)selected->ptr,
+            (const int32_t *)kernel_selected->ptr,
             (const float *)weights->ptr,
             gate_expert_bytes,
             gate_row_bytes,
@@ -10881,7 +11475,7 @@ static int routed_moe_launch(
             (float *)down->ptr,
             down_w,
             (const float *)mid->ptr,
-            (const int32_t *)selected->ptr,
+            (const int32_t *)kernel_selected->ptr,
             down_expert_bytes,
             down_row_bytes,
             expert_mid_dim,

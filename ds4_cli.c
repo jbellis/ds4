@@ -100,6 +100,8 @@ static void usage(FILE *fp) {
         "      Use the CUDA graph backend. This is the normal fast path on CUDA builds.\n"
         "      Multi-GPU CUDA is controlled with DS4_CUDA_DEVICES=0,2 and\n"
         "      DS4_CUDA_PLAN=single|layer; v1 uses host-staged PCIe copies, not P2P.\n"
+        "      Layer mode uses sparse routed-expert caching for short prefill/decode;\n"
+        "      tune with DS4_CUDA_SPARSE_MOE_CACHE_MB or disable with DS4_CUDA_MOE_NO_SPARSE=1.\n"
         "  --cpu\n"
         "      Use the CPU reference/debug backend. Not recommended for normal inference.\n"
         "  --backend NAME\n"

@@ -903,6 +903,29 @@ make cuda CUDA_ARCH=sm_120
 make cuda CUDA_ARCH=native
 ```
 
+For heterogeneous PCIe CUDA systems, layer placement can split DS4 Flash across
+explicit non-contiguous devices. Use PCI bus ordering when matching
+`nvidia-smi` ordinals:
+
+```sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_PLAN=layer \
+./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
+  -p "Hello" -n 64
+```
+
+This mode avoids P2P/NCCL assumptions. It uses host-staged layer-boundary
+copies and sparse routed-expert caching for short prefill/decode. Useful knobs:
+`DS4_CUDA_SPARSE_MOE_CACHE_MB`, `DS4_CUDA_SPARSE_MOE_CACHE_RESERVE_MB`,
+`DS4_CUDA_MOE_SPARSE_PREFILL_MAX_TOKENS`,
+`DS4_CUDA_MOE_SPARSE_MAX_DENSITY_PCT`, `DS4_CUDA_MOE_NO_SPARSE=1`, and
+`DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1`. Prefill keeps dense layer weights hot
+and releases only transient full-MoE ranges by default; set
+`DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS=1` for the older conservative
+release-all behavior. Unless `DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA
+layer mode chunks prefill at the sparse-prefill threshold.
+
 There is also a CPU reference/debug path:
 
 ```sh

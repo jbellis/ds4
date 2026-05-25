@@ -40,6 +40,9 @@ Implemented so far:
 - Memory-weighted contiguous layer placement with configurable reserves.
 - Correctness-first CUDA weight streaming for layer placement when the model
   cannot remain fully resident across the selected GPUs.
+- Sparse routed-expert packing for layer-placement decode and short prefill.
+- Bounded sparse expert cache, controlled by `DS4_CUDA_SPARSE_MOE_CACHE_MB` and
+  `DS4_CUDA_SPARSE_MOE_CACHE_RESERVE_MB`.
 - CUDA smoke coverage for physical devices `0,2` in both `single` and `layer`
   plans.
 - Real q2-imatrix model smoke for layer-placement prefill and decode on devices
@@ -49,8 +52,8 @@ Future optimization work:
 
 - Optimized owner-local scratch pools that avoid copying every scratch tensor at
   layer boundaries.
-- Resident-weight planning that keeps only layers known to fit hot while
-  streaming the rest.
+- Resident dense-weight planning/LRU for non-MoE weights. Do not assume the
+  full 81 GiB q2 GGUF can reside on the current 24 GiB + 48 GiB pair.
 
 Important Stage 4/5 constraint:
 
@@ -272,3 +275,57 @@ Current status:
 - No expert-sharded MoE.
 - No tensor-parallel logits/output.
 - No automatic use of display GPU `1`.
+
+## Stage 6: Usability Pass
+
+Goal: stop layer-placement decode from reloading all routed experts for every
+layer and token.
+
+Implemented behavior:
+
+- Decode no longer calls `ds4_gpu_release_weight_cache()` after every layer by
+  default. Set `DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1` or
+  `DS4_CUDA_LAYER_STREAM_WEIGHTS=1` to restore the conservative streaming
+  fallback.
+- Prefill keeps dense/non-MoE layer weights hot by default and releases only
+  transient full-MoE model ranges. Set
+  `DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS=1` or
+  `DS4_CUDA_LAYER_STREAM_WEIGHTS=1` for the older conservative release-all
+  behavior.
+- `ds4_gpu_routed_moe_*_tensor()` uses sparse expert packing in
+  `DS4_CUDA_PLAN=layer`: it reads router selections, packs only selected
+  experts into contiguous CUDA buffers, remaps the selected ids, and launches
+  the existing MoE kernels unchanged.
+- Short/medium prefill uses the same sparse path up to
+  `DS4_CUDA_MOE_SPARSE_PREFILL_MAX_TOKENS` tokens, default `128`, provided the
+  unique selected experts stay below `DS4_CUDA_MOE_SPARSE_MAX_DENSITY_PCT`
+  percent of all experts, default `75`.
+- Unless `DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA layer mode chunks
+  prefill at the sparse-prefill threshold so medium prompts stay on the sparse
+  path instead of falling back to full-expert prefill.
+- Selected expert triplets are cached per logical device under a bounded cache.
+  Use `DS4_CUDA_SPARSE_MOE_CACHE_MB=0` or `DS4_CUDA_MOE_NO_SPARSE=1` to disable
+  it when debugging.
+
+Current measured result on the test machine:
+
+```sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_PLAN=layer \
+DS4_METAL_GRAPH_TOKEN_PROFILE=1 \
+./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
+  -c 128 -p Hello -n 12 --nothink
+```
+
+Observed after this stage on a 71-token prompt with the sparse prefill threshold
+covering the prompt:
+
+```text
+prefill: 5.77 t/s
+generation on a short `-n 32` run: 3.23 t/s including cold-cache tokens
+warm decode tokens: about 42-80 ms/token in this repeated-token smoke
+```
+
+Previous correctness-first streaming was about `0.16 t/s` prefill and
+`0.02 t/s` generation on the same q2-imatrix smoke.

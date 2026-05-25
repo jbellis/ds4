@@ -4486,6 +4486,10 @@ int ds4_gpu_release_weight_cache(void) {
     return 1;
 }
 
+int ds4_gpu_release_transient_weight_cache(void) {
+    return 1;
+}
+
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
 
