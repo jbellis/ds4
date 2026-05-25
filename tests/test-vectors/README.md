@@ -34,6 +34,11 @@ prompt file and each expected token is hex-encoded by bytes. The official JSON
 files remain in the tree so the compact fixture can be audited against the raw
 API response.
 
+`tolerance` lines are intentionally narrow. They currently apply only to CUDA
+multi-GPU layer placement, require finite logits, and require the expected token
+to stay near the top token by rank and logit margin. Reference paths still use
+exact selected-token parity.
+
 To inspect a local top-logprob dump manually:
 
 ```sh

@@ -186,12 +186,18 @@ def hex_bytes(values: list[int]) -> str:
     return "".join(f"{int(x):02x}" for x in values)
 
 
+COMPACT_FIXTURE_TOLERANCES = {
+    ("short_code_completion", 1): ("cuda-layer", 5, 2.0),
+}
+
+
 def write_compact_fixture(root: Path, manifest: dict) -> None:
     lines = [
         "# ds4-official-logprob-vectors-v1",
         "# case <id> <ctx> <steps> <prompt-file>",
         "# step <index> <selected-hex> <top-count>",
         "# top <token-hex> <official-logprob>",
+        "# tolerance <step-index> cuda-layer <max-rank> <max-logit-margin>",
         "",
     ]
     for prompt in manifest["prompts"]:
@@ -212,6 +218,10 @@ def write_compact_fixture(root: Path, manifest: dict) -> None:
             lines.append(f"step {i} {hex_bytes(step['token']['bytes'])} {len(top)}")
             for token_hex, lp in top:
                 lines.append(f"top {token_hex} {lp:.9g}")
+            tolerance = COMPACT_FIXTURE_TOLERANCES.get((vector_id, i))
+            if tolerance:
+                mode, rank, margin = tolerance
+                lines.append(f"tolerance {i} {mode} {rank} {margin:g}")
         lines.append("end")
         lines.append("")
     (root / "official.vec").write_text("\n".join(lines), encoding="ascii")

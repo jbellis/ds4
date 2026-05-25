@@ -1992,6 +1992,16 @@ extern "C" int ds4_gpu_layer_owner(uint32_t layer_index) {
     return owner;
 }
 
+static int cuda_layer_placement_mode_active(void) {
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    return g_mesh.initialized && g_mesh.ndev > 1 && plan && strcmp(plan, "layer") == 0;
+}
+
+static int cuda_layer_placement_native_prefill_gemm(void) {
+    return cuda_layer_placement_mode_active() &&
+           getenv("DS4_CUDA_LAYER_ALLOW_CUBLAS_PREFILL") == NULL;
+}
+
 extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
     if (!model_map || model_size == 0) return 0;
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
@@ -6437,7 +6447,9 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "q8_0");
     if (!wptr) return 0;
-    if (g_cublas_ready && n_tok > 1) {
+    if (!cuda_layer_placement_native_prefill_gemm() &&
+        g_cublas_ready &&
+        n_tok > 1) {
         const float *w_f32 = cuda_q8_f32_ptr(model_map, weight_offset, weight_bytes, in_dim, out_dim, label);
         if (w_f32) {
             const float alpha = 1.0f;
@@ -6701,7 +6713,11 @@ extern "C" int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out, const void *model_
         !serial_router &&
         n_tok == 1u &&
         getenv("DS4_CUDA_NO_ORDERED_F16_MATMUL") == NULL;
-    if (!serial_f16 && g_cublas_ready && n_tok > 1) {
+    if (!serial_f16 &&
+        !cuda_layer_placement_native_prefill_gemm() &&
+        getenv("DS4_CUDA_NO_CUBLAS_F16_MATMUL") == NULL &&
+        g_cublas_ready &&
+        n_tok > 1) {
         const uint64_t xh_count = n_tok * in_dim;
         __half *xh = (__half *)cuda_tmp_alloc(xh_count * sizeof(__half), "f16 gemm activations");
         if (!xh) return 0;
@@ -7450,7 +7466,10 @@ extern "C" int ds4_gpu_attention_prefill_raw_heads_tensor(ds4_gpu_tensor *heads,
                                                                    head_dim);
         return cuda_ok(cudaGetLastError(), "attention raw window launch");
     }
-    if (g_cublas_ready && n_tokens > 1 && head_dim == 512 &&
+    if (!cuda_layer_placement_native_prefill_gemm() &&
+        g_cublas_ready &&
+        n_tokens > 1 &&
+        head_dim == 512 &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION") == NULL) {
         const uint32_t n_keys = n_tokens;
         const uint64_t score_count = (uint64_t)n_head * n_tokens * n_keys;
@@ -7825,7 +7844,10 @@ static int attention_prefill_mixed_launch(
                                                                    head_dim);
         return cuda_ok(cudaGetLastError(), "attention mixed window launch");
     }
-    if (g_cublas_ready && n_tokens > 1 && head_dim == 512 &&
+    if (!cuda_layer_placement_native_prefill_gemm() &&
+        g_cublas_ready &&
+        n_tokens > 1 &&
+        head_dim == 512 &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION") == NULL) {
         const uint32_t n_keys = n_tokens + n_comp;
         const uint64_t kv_count = (uint64_t)n_keys * head_dim;
@@ -8013,6 +8035,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
         if (endp != out_a_min_env && v > 1 && v < 4096) out_a_cublas_min_tokens = (uint32_t)v;
     }
     if (!g_quality_mode &&
+        !cuda_layer_placement_native_prefill_gemm() &&
         g_cublas_ready &&
         n_tokens >= out_a_cublas_min_tokens &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION_OUTPUT_A") == NULL) {

@@ -102,6 +102,8 @@ static void usage(FILE *fp) {
         "      DS4_CUDA_PLAN=single|layer; v1 uses host-staged PCIe copies, not P2P.\n"
         "      Layer mode uses sparse routed-expert caching for short prefill/decode;\n"
         "      tune with DS4_CUDA_SPARSE_MOE_CACHE_MB or disable with DS4_CUDA_MOE_NO_SPARSE=1.\n"
+        "      Layer prefill uses native CUDA kernels by default; set\n"
+        "      DS4_CUDA_LAYER_ALLOW_CUBLAS_PREFILL=1 only when benchmarking.\n"
         "  --cpu\n"
         "      Use the CPU reference/debug backend. Not recommended for normal inference.\n"
         "  --backend NAME\n"

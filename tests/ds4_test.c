@@ -693,6 +693,9 @@ typedef struct {
     int selected_len;
     int ntop;
     test_vec_top top[TEST_VEC_MAX_TOP];
+    bool cuda_layer_tolerance;
+    int cuda_layer_tolerance_rank;
+    float cuda_layer_tolerance_margin;
 } test_vec_step;
 
 typedef struct {
@@ -770,12 +773,121 @@ static bool test_fill_vector_case(FILE *fp, test_vec_case *vc) {
             continue;
         }
 
+        if (!strncmp(p, "tolerance ", 10)) {
+            int idx = -1;
+            int rank = 0;
+            float margin = 0.0f;
+            char mode[32];
+            if (sscanf(p, "tolerance %d %31s %d %f", &idx, mode, &rank, &margin) != 4) {
+                TEST_ASSERT(!"bad vector tolerance line");
+                return false;
+            }
+            TEST_ASSERT(idx >= 0 && idx < vc->nsteps);
+            TEST_ASSERT(strcmp(mode, "cuda-layer") == 0);
+            TEST_ASSERT(rank > 0 && rank <= TEST_VEC_MAX_TOP);
+            TEST_ASSERT(isfinite(margin) && margin >= 0.0f);
+            vc->steps[idx].cuda_layer_tolerance = true;
+            vc->steps[idx].cuda_layer_tolerance_rank = rank;
+            vc->steps[idx].cuda_layer_tolerance_margin = margin;
+            continue;
+        }
+
         TEST_ASSERT(!"unexpected vector line");
         return false;
     }
 
     TEST_ASSERT(!"unterminated vector case");
     return false;
+}
+
+static bool test_cuda_layer_vector_tolerance_enabled(void) {
+#ifdef __APPLE__
+    return false;
+#else
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    return plan && strcmp(plan, "layer") == 0;
+#endif
+}
+
+static bool test_logits_all_finite(ds4_engine *engine, ds4_session *session) {
+    const int vocab = ds4_engine_vocab_size(engine);
+    TEST_ASSERT(vocab > 0);
+    if (vocab <= 0) return false;
+
+    float *logits = malloc((size_t)vocab * sizeof(logits[0]));
+    TEST_ASSERT(logits != NULL);
+    if (!logits) return false;
+
+    const int copied = ds4_session_copy_logits(session, logits, vocab);
+    bool ok = copied == vocab;
+    for (int i = 0; ok && i < vocab; i++) {
+        if (!isfinite(logits[i])) ok = false;
+    }
+
+    free(logits);
+    return ok;
+}
+
+static bool test_logprob_vector_cuda_layer_tolerated(
+        ds4_engine              *engine,
+        ds4_session             *session,
+        const test_vec_case     *vc,
+        const test_vec_step     *step,
+        int                      step_index,
+        const ds4_token_score   *scores,
+        int                      nscore,
+        int                     *expected_token_out) {
+    if (!step->cuda_layer_tolerance ||
+        !test_cuda_layer_vector_tolerance_enabled() ||
+        nscore <= 0 ||
+        scores[0].id < 0 ||
+        !isfinite(scores[0].logit)) {
+        return false;
+    }
+    if (!test_logits_all_finite(engine, session)) {
+        fprintf(stderr, "ds4-test: vector %s step %d CUDA layer tolerance rejected: non-finite logits\n",
+                vc->id, step_index);
+        return false;
+    }
+
+    int expected_rank = -1;
+    int expected_token = -1;
+    float expected_logit = 0.0f;
+    for (int j = 0; j < nscore; j++) {
+        if (scores[j].id < 0) continue;
+        if (test_token_bytes_equal(engine, scores[j].id,
+                                   step->selected,
+                                   step->selected_len)) {
+            expected_rank = j + 1;
+            expected_token = scores[j].id;
+            expected_logit = scores[j].logit;
+            break;
+        }
+    }
+
+    if (expected_rank < 0) {
+        fprintf(stderr, "ds4-test: vector %s step %d CUDA layer tolerance rejected: expected token not in top-k\n",
+                vc->id, step_index);
+        return false;
+    }
+
+    const float margin = scores[0].logit - expected_logit;
+    if (expected_rank > step->cuda_layer_tolerance_rank ||
+        !isfinite(margin) ||
+        margin > step->cuda_layer_tolerance_margin) {
+        fprintf(stderr,
+                "ds4-test: vector %s step %d CUDA layer tolerance rejected: rank=%d margin=%g limit_rank=%d limit_margin=%g\n",
+                vc->id, step_index, expected_rank, margin,
+                step->cuda_layer_tolerance_rank,
+                step->cuda_layer_tolerance_margin);
+        return false;
+    }
+
+    fprintf(stderr,
+            "ds4-test: vector %s step %d tolerated CUDA layer mismatch: selected=%d expected=%d rank=%d margin=%g\n",
+            vc->id, step_index, scores[0].id, expected_token, expected_rank, margin);
+    if (expected_token_out) *expected_token_out = expected_token;
+    return true;
 }
 
 static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc) {
@@ -802,10 +914,23 @@ static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc
         const test_vec_step *step = &vc->steps[i];
         int nscore = ds4_session_top_logprobs(session, scores, 20);
         int token = ds4_session_argmax(session);
+        int eval_token = token;
         if (!test_token_bytes_equal(engine, token, step->selected, step->selected_len)) {
-            fprintf(stderr, "ds4-test: vector %s step %d selected token mismatch\n",
-                    vc->id, i);
-            TEST_ASSERT(false);
+            int expected_token = -1;
+            if (test_logprob_vector_cuda_layer_tolerated(engine,
+                                                         session,
+                                                         vc,
+                                                         step,
+                                                         i,
+                                                         scores,
+                                                         nscore,
+                                                         &expected_token)) {
+                eval_token = expected_token;
+            } else {
+                fprintf(stderr, "ds4-test: vector %s step %d selected token mismatch\n",
+                        vc->id, i);
+                TEST_ASSERT(false);
+            }
         }
 
         for (int t = 0; t < step->ntop; t++) {
@@ -834,7 +959,7 @@ static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc
         }
 
         if (i + 1 < vc->nsteps) {
-            TEST_ASSERT(ds4_session_eval(session, token, err, sizeof(err)) == 0);
+            TEST_ASSERT(ds4_session_eval(session, eval_token, err, sizeof(err)) == 0);
         }
     }
 

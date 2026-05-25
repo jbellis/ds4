@@ -923,8 +923,12 @@ copies and sparse routed-expert caching for short prefill/decode. Useful knobs:
 `DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1`. Prefill keeps dense layer weights hot
 and releases only transient full-MoE ranges by default; set
 `DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS=1` for the older conservative
-release-all behavior. Unless `DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA
-layer mode chunks prefill at the sparse-prefill threshold.
+release-all behavior. Layer-placement prefill uses native CUDA kernels by
+default because the cuBLAS-backed batched prefill paths produced non-finite
+state on the tested heterogeneous PCIe setup; set
+`DS4_CUDA_LAYER_ALLOW_CUBLAS_PREFILL=1` only for benchmarking that path. Unless
+`DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA layer mode chunks prefill at
+the sparse-prefill threshold.
 
 There is also a CPU reference/debug path:
 
@@ -961,6 +965,11 @@ captured from the official DeepSeek V4 Flash API. The requests use
 attention regressions show up before they become long generation failures. The
 C runner pins `DS4_METAL_PREFILL_CHUNK=2048` for this strict API-vector
 comparison.
+
+CUDA multi-GPU layer placement has one explicitly marked backend-sensitive
+vector tolerance. It still requires finite logits, a top-5 expected token, and a
+small observed logit margin; CPU/Metal/reference paths keep exact selected-token
+parity.
 
 All project tests are driven by the C runner, with a small `ds4-eval`
 extractor self-test run first:
