@@ -923,12 +923,8 @@ copies and sparse routed-expert caching for short prefill/decode. Useful knobs:
 `DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1`. Prefill keeps dense layer weights hot
 and releases only transient full-MoE ranges by default; set
 `DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS=1` for the older conservative
-release-all behavior. Layer-placement prefill uses native CUDA kernels by
-default because the cuBLAS-backed batched prefill paths produced non-finite
-state on the tested heterogeneous PCIe setup; set
-`DS4_CUDA_LAYER_ALLOW_CUBLAS_PREFILL=1` only for benchmarking that path. Unless
-`DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA layer mode chunks prefill at
-the sparse-prefill threshold.
+release-all behavior. Unless `DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA
+layer mode chunks prefill at the sparse-prefill threshold.
 
 There is also a CPU reference/debug path:
 

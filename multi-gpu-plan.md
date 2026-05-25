@@ -308,12 +308,10 @@ Implemented behavior:
 - Selected expert triplets are cached per logical device under a bounded cache.
   Use `DS4_CUDA_SPARSE_MOE_CACHE_MB=0` or `DS4_CUDA_MOE_NO_SPARSE=1` to disable
   it when debugging.
-- Multi-GPU layer-placement prefill now defaults away from cuBLAS-backed batch
-  GEMM/attention branches. On the 3090 Ti + RTX PRO 5000 Blackwell WSL setup,
-  those branches produced non-finite hidden state in early layers; native CUDA
-  prefill is slower but removes that corruption class. Set
-  `DS4_CUDA_LAYER_ALLOW_CUBLAS_PREFILL=1` only to reproduce or benchmark the
-  cuBLAS path.
+- cuBLAS-backed batched prefill is enabled for layer placement. The corruption
+  seen on the 3090 Ti + RTX PRO 5000 Blackwell WSL setup was a stream-ordering
+  bug: cuBLAS was on a separate nonblocking stream while producer/consumer
+  kernels used the default stream.
 - Official-vector testing keeps exact selected-token parity for reference paths.
   CUDA layer placement has a narrow opt-in fixture tolerance for backend-sensitive
   cases: all logits must be finite, the expected token must remain within the
@@ -354,11 +352,10 @@ DS4_TEST_VECTOR_FILE=/tmp/ds4-short-3-official.vec \
 ./ds4_test --logprob-vectors
 ```
 
-Result: `logprob-vectors: OK` for `short_italian_fact`,
+After the cuBLAS stream-ordering fix, default layer-placement behavior (no
+cuBLAS override env) produced `logprob-vectors: OK` for `short_italian_fact`,
 `short_code_completion`, and `short_reasoning_plain`. The code-completion vector
 tolerates only step 1 under CUDA layer mode; observed `C` beat official `c` by
-`1.17784` logits while `c` remained rank 2, and decode plus fresh-prefill
-diagnostics both selected the same alternate token. A short real generation with
-`-c 128` produced `Ada Lovelace è stata una matem...` with about `0.74 t/s`
-prefill and `2.35 t/s` generation after disabling layer-prefill cuBLAS paths by
-default.
+`1.09848` logits while `c` remained rank 2. The CUDA long-context smoke also
+passed. Decode plus fresh-prefill diagnostics both selected the same alternate
+token for this backend-sensitive vector.
