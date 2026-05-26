@@ -9303,13 +9303,11 @@ static bool metal_graph_prepare_output_root_device(ds4_gpu_graph *g) {
     const int root = ds4_gpu_tensor_device(g->logits);
     if (root < 0) return false;
     DS4_MOVE_GRAPH_TENSOR(g, root, cur_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, root, flat_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, root, output_pre);
-    DS4_MOVE_GRAPH_TENSOR(g, root, output_weights);
-    DS4_MOVE_GRAPH_TENSOR(g, root, output_embd);
-    DS4_MOVE_GRAPH_TENSOR(g, root, output_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, root, logits);
-    DS4_MOVE_GRAPH_TENSOR(g, root, comp_selected);
+    DS4_PLACE_GRAPH_SCRATCH(g, root, flat_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, root, output_pre);
+    DS4_PLACE_GRAPH_SCRATCH(g, root, output_weights);
+    DS4_PLACE_GRAPH_SCRATCH(g, root, output_embd);
+    DS4_PLACE_GRAPH_SCRATCH(g, root, output_norm);
     return ds4_gpu_set_current_device(root) != 0;
 }
 
