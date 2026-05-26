@@ -62,6 +62,8 @@ struct ds4_cuda_dev {
     uint64_t sparse_moe_down_bytes;
     int32_t *sparse_moe_selected;
     uint64_t sparse_moe_selected_bytes;
+    const char **sparse_moe_ptrs;
+    uint64_t sparse_moe_ptrs_bytes;
     cudaDeviceProp prop;
 };
 
@@ -160,6 +162,7 @@ struct cuda_sparse_moe_cache_entry {
     uint64_t down_offset;
     uint64_t gate_bytes;
     uint64_t down_bytes;
+    char *alloc_ptr;
     char *gate_ptr;
     char *up_ptr;
     char *down_ptr;
@@ -1567,9 +1570,13 @@ static void cuda_sparse_moe_release_all(void) {
     if (!g_mesh.initialized) return;
     for (const cuda_sparse_moe_cache_entry &e : g_sparse_moe_cache) {
         (void)cuda_mesh_set_device(e.device, "sparse moe cache free set device");
-        if (e.gate_ptr) (void)cudaFree(e.gate_ptr);
-        if (e.up_ptr) (void)cudaFree(e.up_ptr);
-        if (e.down_ptr) (void)cudaFree(e.down_ptr);
+        if (e.alloc_ptr) {
+            (void)cudaFree(e.alloc_ptr);
+        } else {
+            if (e.gate_ptr) (void)cudaFree(e.gate_ptr);
+            if (e.up_ptr) (void)cudaFree(e.up_ptr);
+            if (e.down_ptr) (void)cudaFree(e.down_ptr);
+        }
     }
     g_sparse_moe_cache.clear();
     g_sparse_moe_cache_by_key.clear();
@@ -1596,6 +1603,11 @@ static void cuda_sparse_moe_release_all(void) {
             (void)cudaFree(d->sparse_moe_selected);
             d->sparse_moe_selected = NULL;
             d->sparse_moe_selected_bytes = 0;
+        }
+        if (d->sparse_moe_ptrs) {
+            (void)cudaFree(d->sparse_moe_ptrs);
+            d->sparse_moe_ptrs = NULL;
+            d->sparse_moe_ptrs_bytes = 0;
         }
     }
     (void)cuda_mesh_set_device(cuda_mesh_root(), "restore root after sparse moe free");
@@ -9928,6 +9940,107 @@ __global__ static void moe_gate_up_mid_decode_q4K_qwarp32_kernel(
     }
 }
 
+__global__ static void moe_gate_up_mid_decode_lut_ptrs_qwarp32_kernel(
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const char * const *gate_ptrs,
+        const char * const *up_ptrs,
+        const cuda_block_q8_K *xq,
+        const float *weights,
+        uint64_t gate_row_bytes,
+        uint32_t xq_blocks,
+        uint32_t expert_mid_dim,
+        uint32_t write_aux,
+        float clamp) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row_lane = threadIdx.x >> 3u;
+    uint32_t slot = blockIdx.y;
+    const cuda_block_q8_K *xqb = xq;
+    __shared__ cuda_block_q8_K sxq[16];
+    __shared__ uint64_t s_iq2_grid[256];
+    __shared__ uint8_t s_iq2_signs[128];
+    if (xq_blocks <= 16u) {
+        for (uint32_t i = threadIdx.x; i < xq_blocks; i += blockDim.x) sxq[i] = xqb[i];
+        for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) s_iq2_grid[i] = cuda_iq2xxs_grid[i];
+        for (uint32_t i = threadIdx.x; i < 128u; i += blockDim.x) s_iq2_signs[i] = cuda_ksigns_iq2xs[i];
+        __syncthreads();
+        xqb = sxq;
+    }
+    for (uint32_t rr = 0; rr < 4u; rr++) {
+        uint32_t row = blockIdx.x * 128u + row_lane + rr * 32u;
+        if (row >= expert_mid_dim) continue;
+        const cuda_block_iq2_xxs *gr = (const cuda_block_iq2_xxs *)(gate_ptrs[slot] + (uint64_t)row * gate_row_bytes);
+        const cuda_block_iq2_xxs *ur = (const cuda_block_iq2_xxs *)(up_ptrs[slot] + (uint64_t)row * gate_row_bytes);
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (uint32_t b = lane; b < xq_blocks; b += 8u) {
+            gate += dev_dot_iq2_xxs_q8_K_block_lut(gr + b, xqb + b, s_iq2_grid, s_iq2_signs);
+            up += dev_dot_iq2_xxs_q8_K_block_lut(ur + b, xqb + b, s_iq2_grid, s_iq2_signs);
+        }
+        gate = quarter_warp_sum_f32(gate, lane);
+        up = quarter_warp_sum_f32(up, lane);
+        if (lane == 0) {
+            if (clamp > 1.0e-6f) {
+                if (gate > clamp) gate = clamp;
+                if (up > clamp) up = clamp;
+                if (up < -clamp) up = -clamp;
+            }
+            const uint64_t off = (uint64_t)slot * expert_mid_dim + row;
+            if (write_aux) {
+                gate_out[off] = gate;
+                up_out[off] = up;
+            }
+            mid_out[off] = (gate / (1.0f + expf(-gate))) * up * weights[slot];
+        }
+    }
+}
+
+__global__ static void moe_gate_up_mid_decode_q4K_ptrs_qwarp32_kernel(
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const char * const *gate_ptrs,
+        const char * const *up_ptrs,
+        const cuda_block_q8_K *xq,
+        const float *weights,
+        uint64_t gate_row_bytes,
+        uint32_t xq_blocks,
+        uint32_t expert_mid_dim,
+        uint32_t write_aux,
+        float clamp) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row_lane = threadIdx.x >> 3u;
+    uint32_t slot = blockIdx.y;
+    for (uint32_t rr = 0; rr < 4u; rr++) {
+        uint32_t row = blockIdx.x * 128u + row_lane + rr * 32u;
+        if (row >= expert_mid_dim) continue;
+        const cuda_block_q4_K *gr = (const cuda_block_q4_K *)(gate_ptrs[slot] + (uint64_t)row * gate_row_bytes);
+        const cuda_block_q4_K *ur = (const cuda_block_q4_K *)(up_ptrs[slot] + (uint64_t)row * gate_row_bytes);
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (uint32_t b = lane; b < xq_blocks; b += 8u) {
+            gate += dev_dot_q4_K_q8_K_block(gr + b, xq + b);
+            up += dev_dot_q4_K_q8_K_block(ur + b, xq + b);
+        }
+        gate = quarter_warp_sum_f32(gate, lane);
+        up = quarter_warp_sum_f32(up, lane);
+        if (lane == 0) {
+            if (clamp > 1.0e-6f) {
+                if (gate > clamp) gate = clamp;
+                if (up > clamp) up = clamp;
+                if (up < -clamp) up = -clamp;
+            }
+            const uint64_t off = (uint64_t)slot * expert_mid_dim + row;
+            if (write_aux) {
+                gate_out[off] = gate;
+                up_out[off] = up;
+            }
+            mid_out[off] = (gate / (1.0f + expf(-gate))) * up * weights[slot];
+        }
+    }
+}
+
 __global__ static void moe_down_sum6_qwarp32_kernel(
         float *out,
         const char *down_base,
@@ -9955,6 +10068,29 @@ __global__ static void moe_down_sum6_qwarp32_kernel(
     if (lane == 0) out[row] = total;
 }
 
+__global__ static void moe_down_sum6_ptrs_qwarp32_kernel(
+        float *out,
+        const char * const *down_ptrs,
+        const cuda_block_q8_K *midq,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 6u; slot++) {
+        const cuda_block_q2_K *wr = (const cuda_block_q2_K *)(down_ptrs[slot] + (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0) total += acc;
+    }
+    if (lane == 0) out[row] = total;
+}
+
 __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
         float *out,
         const char *down_base,
@@ -9973,6 +10109,29 @@ __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
         int32_t expert_i = selected[slot];
         if (expert_i < 0) expert_i = 0;
         const cuda_block_q4_K *wr = (const cuda_block_q4_K *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q4_K_q8_K_block(wr + b, xq + b);
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0) total += acc;
+    }
+    if (lane == 0) out[row] = total;
+}
+
+__global__ static void moe_down_q4K_sum6_ptrs_qwarp32_kernel(
+        float *out,
+        const char * const *down_ptrs,
+        const cuda_block_q8_K *midq,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 6u; slot++) {
+        const cuda_block_q4_K *wr = (const cuda_block_q4_K *)(down_ptrs[slot] + (uint64_t)row * down_row_bytes);
         const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
         float acc = 0.0f;
         for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q4_K_q8_K_block(wr + b, xq + b);
@@ -10647,6 +10806,33 @@ static int cuda_sparse_moe_ensure_i32_buffer(
     return 1;
 }
 
+static int cuda_sparse_moe_ensure_ptr_buffer(
+        const char ***ptr,
+        uint64_t *cap,
+        uint64_t bytes,
+        const char *what) {
+    if (*cap >= bytes && *ptr) return 1;
+    if (*ptr) {
+        (void)cudaFree((void *)*ptr);
+        *ptr = NULL;
+        *cap = 0;
+    }
+    if (bytes == 0) return 1;
+    void *dev = NULL;
+    cudaError_t err = cudaMalloc(&dev, (size_t)bytes);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE alloc failed for %s (%.2f MiB): %s\n",
+                what ? what : "buffer",
+                (double)bytes / 1048576.0,
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    *ptr = (const char **)dev;
+    *cap = bytes;
+    return 1;
+}
+
 static int cuda_sparse_moe_upload_model_slice(
         char *dst,
         const void *model_map,
@@ -10781,19 +10967,15 @@ static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
     const uint64_t entry_bytes = gate_expert_bytes * 2u + down_expert_bytes;
     if (!cuda_sparse_moe_cache_has_budget(device, entry_bytes)) return NULL;
 
-    char *gate = NULL;
-    char *up = NULL;
-    char *down = NULL;
-    cudaError_t err = cudaMalloc(&gate, (size_t)gate_expert_bytes);
-    if (err == cudaSuccess) err = cudaMalloc(&up, (size_t)gate_expert_bytes);
-    if (err == cudaSuccess) err = cudaMalloc(&down, (size_t)down_expert_bytes);
+    char *block = NULL;
+    cudaError_t err = cudaMalloc(&block, (size_t)entry_bytes);
     if (err != cudaSuccess) {
-        if (gate) (void)cudaFree(gate);
-        if (up) (void)cudaFree(up);
-        if (down) (void)cudaFree(down);
         (void)cudaGetLastError();
         return NULL;
     }
+    char *gate = block;
+    char *up = gate + gate_expert_bytes;
+    char *down = up + gate_expert_bytes;
     if (!cuda_sparse_moe_upload_model_slice(gate, model_map, model_size,
                                             gate_offset, gate_expert_bytes,
                                             "sparse moe cached gate") ||
@@ -10803,9 +10985,7 @@ static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
         !cuda_sparse_moe_upload_model_slice(down, model_map, model_size,
                                             down_offset, down_expert_bytes,
                                             "sparse moe cached down")) {
-        (void)cudaFree(gate);
-        (void)cudaFree(up);
-        (void)cudaFree(down);
+        (void)cudaFree(block);
         return NULL;
     }
 
@@ -10818,6 +10998,7 @@ static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
     e.down_offset = down_offset;
     e.gate_bytes = gate_expert_bytes;
     e.down_bytes = down_expert_bytes;
+    e.alloc_ptr = block;
     e.gate_ptr = gate;
     e.up_ptr = up;
     e.down_ptr = down;
@@ -10846,6 +11027,129 @@ static uint32_t cuda_sparse_moe_max_density_pct(void) {
     if (end == env) return 75u;
     if (v > 100ul) v = 100ul;
     return (uint32_t)v;
+}
+
+static int cuda_sparse_moe_prepare_decode_ptrs(
+        const char ***gate_ptrs,
+        const char ***up_ptrs,
+        const char ***down_ptrs,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_total_expert,
+        uint32_t n_expert) {
+    if (getenv("DS4_CUDA_MOE_PTR_DECODE") == NULL) return 0;
+    if (!gate_ptrs || !up_ptrs || !down_ptrs || !selected || !model_map ||
+        n_expert == 0 || n_expert > 16u || n_total_expert == 0) {
+        return 0;
+    }
+    if (!cuda_layer_plan_enabled() &&
+        !cuda_single_stream_weights_enabled() &&
+        getenv("DS4_CUDA_MOE_SPARSE") == NULL) {
+        return 0;
+    }
+    if (getenv("DS4_CUDA_MOE_NO_SPARSE") != NULL ||
+        getenv("DS4_CUDA_MOE_NO_SPARSE_DECODE") != NULL) {
+        return 0;
+    }
+    if (gate_expert_bytes > UINT64_MAX / n_total_expert ||
+        down_expert_bytes > UINT64_MAX / n_total_expert) {
+        return 0;
+    }
+    if (gate_offset > model_size || up_offset > model_size || down_offset > model_size ||
+        (uint64_t)n_total_expert * gate_expert_bytes > model_size - gate_offset ||
+        (uint64_t)n_total_expert * gate_expert_bytes > model_size - up_offset ||
+        (uint64_t)n_total_expert * down_expert_bytes > model_size - down_offset) {
+        return 0;
+    }
+
+    const int logical = cuda_mesh_current_logical_device();
+    if (!cuda_mesh_valid_device(logical)) return 0;
+    ds4_cuda_dev *d = &g_mesh.dev[logical];
+    const int prep_profile = getenv("DS4_CUDA_MOE_PREP_PROFILE") != NULL;
+    const double prep_t0 = prep_profile ? cuda_wall_sec() : 0.0;
+
+    int32_t host_selected[16];
+    cudaError_t err = cudaMemcpy(host_selected,
+                                 selected->ptr,
+                                 (size_t)n_expert * sizeof(host_selected[0]),
+                                 cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE selected read failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    const double prep_t_read = prep_profile ? cuda_wall_sec() : 0.0;
+
+    const char *host_ptrs[16u * 3u];
+    uint32_t cache_hits = 0;
+    uint32_t cache_loads = 0;
+    for (uint32_t i = 0; i < n_expert; i++) {
+        int32_t expert_i = host_selected[i];
+        if (expert_i < 0 || (uint32_t)expert_i >= n_total_expert) expert_i = 0;
+        const uint64_t expert = (uint32_t)expert_i;
+        int cache_loaded = 0;
+        const cuda_sparse_moe_cache_entry *cached =
+            cuda_sparse_moe_cache_get_or_load(model_map,
+                                              model_size,
+                                              gate_offset + expert * gate_expert_bytes,
+                                              up_offset + expert * gate_expert_bytes,
+                                              down_offset + expert * down_expert_bytes,
+                                              gate_expert_bytes,
+                                              down_expert_bytes,
+                                              &cache_loaded);
+        if (!cached) return 0;
+        if (cache_loaded) cache_loads++;
+        else cache_hits++;
+        host_ptrs[i] = cached->gate_ptr;
+        host_ptrs[n_expert + i] = cached->up_ptr;
+        host_ptrs[n_expert * 2u + i] = cached->down_ptr;
+    }
+    const double prep_t_cache = prep_profile ? cuda_wall_sec() : 0.0;
+
+    const uint64_t ptr_bytes = (uint64_t)n_expert * 3u * sizeof(host_ptrs[0]);
+    if (!cuda_sparse_moe_ensure_ptr_buffer(&d->sparse_moe_ptrs,
+                                           &d->sparse_moe_ptrs_bytes,
+                                           ptr_bytes,
+                                           "sparse moe decode ptrs")) {
+        return 0;
+    }
+    err = cudaMemcpy((void *)d->sparse_moe_ptrs,
+                     host_ptrs,
+                     (size_t)ptr_bytes,
+                     cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA sparse MoE pointer upload failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    const double prep_t_upload = prep_profile ? cuda_wall_sec() : 0.0;
+
+    *gate_ptrs = d->sparse_moe_ptrs;
+    *up_ptrs = d->sparse_moe_ptrs + n_expert;
+    *down_ptrs = d->sparse_moe_ptrs + n_expert * 2u;
+    if (prep_profile) {
+        fprintf(stderr,
+                "ds4: CUDA sparse MoE ptr prepare dev=%d experts=%u "
+                "read=%.3fms cache=%.3fms ptr_upload=%.3fms total=%.3fms "
+                "cache_hit=%u cache_load=%u\n",
+                logical,
+                n_expert,
+                (prep_t_read - prep_t0) * 1000.0,
+                (prep_t_cache - prep_t_read) * 1000.0,
+                (prep_t_upload - prep_t_cache) * 1000.0,
+                (prep_t_upload - prep_t0) * 1000.0,
+                cache_hits,
+                cache_loads);
+    }
+    return 1;
 }
 
 static int cuda_sparse_moe_prepare(
@@ -11150,28 +11454,52 @@ static int routed_moe_launch(
     const char *gate_w = NULL;
     const char *up_w = NULL;
     const char *down_w = NULL;
-    if (cuda_sparse_moe_prepare(&gate_w,
-                                &up_w,
-                                &down_w,
-                                &sparse_selected,
-                                model_map,
-                                model_size,
-                                gate_offset,
-                                up_offset,
-                                down_offset,
-                                gate_expert_bytes,
-                                down_expert_bytes,
-                                selected,
-                                n_total_expert,
-                                n_expert,
-                                n_tokens)) {
+    const char **gate_ptrs = NULL;
+    const char **up_ptrs = NULL;
+    const char **down_ptrs = NULL;
+    int use_decode_ptrs = 0;
+    const uint32_t decode_xq_blocks = expert_in_dim / CUDA_QK_K;
+    if (n_tokens == 1u &&
+        n_expert == 6u &&
+        decode_xq_blocks <= 16u &&
+        getenv("DS4_CUDA_MOE_NO_DIRECT_DOWN_SUM6") == NULL &&
+        (q4k_path || getenv("DS4_CUDA_MOE_NO_DECODE_LUT_GATE") == NULL) &&
+        cuda_sparse_moe_prepare_decode_ptrs(&gate_ptrs,
+                                            &up_ptrs,
+                                            &down_ptrs,
+                                            model_map,
+                                            model_size,
+                                            gate_offset,
+                                            up_offset,
+                                            down_offset,
+                                            gate_expert_bytes,
+                                            down_expert_bytes,
+                                            selected,
+                                            n_total_expert,
+                                            n_expert)) {
+        use_decode_ptrs = 1;
+    } else if (cuda_sparse_moe_prepare(&gate_w,
+                                       &up_w,
+                                       &down_w,
+                                       &sparse_selected,
+                                       model_map,
+                                       model_size,
+                                       gate_offset,
+                                       up_offset,
+                                       down_offset,
+                                       gate_expert_bytes,
+                                       down_expert_bytes,
+                                       selected,
+                                       n_total_expert,
+                                       n_expert,
+                                       n_tokens)) {
         kernel_selected = &sparse_selected;
     } else {
         gate_w = cuda_model_range_ptr(model_map, gate_offset, gate_bytes, "moe_gate");
         up_w = cuda_model_range_ptr(model_map, up_offset, gate_bytes, "moe_up");
         down_w = cuda_model_range_ptr(model_map, down_offset, down_bytes, "moe_down");
     }
-    if (!gate_w || !up_w || !down_w) return 0;
+    if (!use_decode_ptrs && (!gate_w || !up_w || !down_w)) return 0;
 
     int ok = 1;
     const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
@@ -11417,7 +11745,35 @@ static int routed_moe_launch(
                     clamp);
             } else if (ok) {
                 dim3 qgrid((expert_mid_dim + 127u) / 128u, n_tokens * n_expert, 1);
-                if (use_decode_lut_gate && q4k_path) {
+                if (use_decode_ptrs && q4k_path) {
+                    moe_gate_up_mid_decode_q4K_ptrs_qwarp32_kernel<<<qgrid, 256>>>(
+                        (float *)gate->ptr,
+                        (float *)up->ptr,
+                        (float *)mid->ptr,
+                        gate_ptrs,
+                        up_ptrs,
+                        xq,
+                        (const float *)weights->ptr,
+                        gate_row_bytes,
+                        xq_blocks,
+                        expert_mid_dim,
+                        write_gate_up,
+                        clamp);
+                } else if (use_decode_ptrs) {
+                    moe_gate_up_mid_decode_lut_ptrs_qwarp32_kernel<<<qgrid, 256>>>(
+                        (float *)gate->ptr,
+                        (float *)up->ptr,
+                        (float *)mid->ptr,
+                        gate_ptrs,
+                        up_ptrs,
+                        xq,
+                        (const float *)weights->ptr,
+                        gate_row_bytes,
+                        xq_blocks,
+                        expert_mid_dim,
+                        write_gate_up,
+                        clamp);
+                } else if (use_decode_lut_gate && q4k_path) {
                     moe_gate_up_mid_decode_q4K_qwarp32_kernel<<<qgrid, 256>>>(
                         (float *)gate->ptr,
                         (float *)up->ptr,
@@ -11492,7 +11848,23 @@ static int routed_moe_launch(
             }
             if (use_direct_down_sum6) {
                 dim3 sgrid((out_dim + 31u) / 32u, 1, 1);
-                if (q4k_path) {
+                if (use_decode_ptrs && q4k_path) {
+                    moe_down_q4K_sum6_ptrs_qwarp32_kernel<<<sgrid, 256>>>(
+                        (float *)out->ptr,
+                        down_ptrs,
+                        midq,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim);
+                } else if (use_decode_ptrs) {
+                    moe_down_sum6_ptrs_qwarp32_kernel<<<sgrid, 256>>>(
+                        (float *)out->ptr,
+                        down_ptrs,
+                        midq,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim);
+                } else if (q4k_path) {
                     moe_down_q4K_sum6_qwarp32_kernel<<<sgrid, 256>>>(
                         (float *)out->ptr,
                         down_w,
