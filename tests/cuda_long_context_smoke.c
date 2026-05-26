@@ -1,6 +1,7 @@
 #include "ds4_gpu.h"
 
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -118,6 +119,7 @@ static int check_decode_attention_overflow_path(void) {
                                               n_raw,
                                               0,
                                               comp,
+                                              0,
                                               n_comp,
                                               NULL,
                                               0,
@@ -148,10 +150,54 @@ static int check_decode_attention_overflow_path(void) {
     return rc;
 }
 
+static int check_directional_steering_project(void) {
+    const uint32_t width = 8;
+    const uint32_t rows = 2;
+    const uint32_t layer = 1;
+    const float scale = 0.25f;
+    const int n_devices = ds4_gpu_device_count();
+    int rc = 0;
+
+    for (int dev = 0; dev < n_devices; dev++) {
+        float x_host[16] = {
+            2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+           -4.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        };
+        float dirs_host[16] = {0};
+        float out_host[16] = {0};
+        dirs_host[layer * width] = 1.0f;
+
+        ds4_gpu_tensor *x = ds4_gpu_tensor_alloc_on(dev, sizeof(x_host));
+        ds4_gpu_tensor *dirs = ds4_gpu_tensor_alloc_on(dev, sizeof(dirs_host));
+        int ok = x && dirs &&
+                 ds4_gpu_tensor_write(x, 0, x_host, sizeof(x_host)) &&
+                 ds4_gpu_tensor_write(dirs, 0, dirs_host, sizeof(dirs_host)) &&
+                 ds4_gpu_directional_steering_project_tensor(
+                         x, dirs, layer, width, rows, scale) &&
+                 ds4_gpu_synchronize() &&
+                 ds4_gpu_tensor_read(x, 0, out_host, sizeof(out_host));
+
+        if (!ok ||
+            fabsf(out_host[0] - 1.5f) > 1.0e-5f ||
+            fabsf(out_host[1] - 3.0f) > 1.0e-5f ||
+            fabsf(out_host[8] - -3.0f) > 1.0e-5f ||
+            fabsf(out_host[10] - 5.0f) > 1.0e-5f) {
+            fprintf(stderr, "directional steering projection failed on logical device %d\n", dev);
+            rc = 1;
+        }
+
+        ds4_gpu_tensor_free(dirs);
+        ds4_gpu_tensor_free(x);
+    }
+
+    return rc;
+}
+
 int main(void) {
     if (!ds4_gpu_init()) return 1;
     int rc = check_large_topk();
     if (check_decode_attention_overflow_path() != 0) rc = 1;
+    if (check_directional_steering_project() != 0) rc = 1;
     ds4_gpu_cleanup();
     if (rc == 0) puts("cuda long-context regression: OK");
     return rc;

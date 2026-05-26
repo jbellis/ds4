@@ -8767,6 +8767,8 @@ typedef struct {
     ds4_gpu_tensor *batch_ffn_out;
     bool materialize_ffn_out;
     ds4_gpu_tensor *directional_steering_dirs;
+    ds4_gpu_tensor *directional_steering_dirs_device[DS4_CUDA_MAX_LOGICAL_DEVICES];
+    bool directional_steering_loaded;
     float directional_steering_attn_scale;
     float directional_steering_ffn_scale;
     uint32_t power_percent;
@@ -9022,6 +9024,8 @@ static void metal_graph_free(ds4_gpu_graph *g) {
             if (g->batch_next_hc == g->batch_next_hc_device[d]) g->batch_next_hc = NULL;
             g->batch_next_hc_device[d] = NULL;
         }
+        ds4_gpu_tensor_free(g->directional_steering_dirs_device[d]);
+        g->directional_steering_dirs_device[d] = NULL;
     }
     ds4_gpu_tensor_free(g->directional_steering_dirs);
     ds4_gpu_tensor_free(g->batch_ffn_out);
@@ -9676,7 +9680,17 @@ static bool metal_graph_load_directional_steering(
     const uint64_t n = (uint64_t)DS4_N_LAYER * DS4_N_EMBD;
     float *dirs = xmalloc((size_t)n * sizeof(dirs[0]));
     bool ok = read_f32_binary_file(path, dirs, n);
-    if (ok) {
+    if (ok && g->layer_sharded) {
+        for (int d = 0; ok && d < g->n_devices; d++) {
+            g->directional_steering_dirs_device[d] =
+                metal_graph_alloc_tensor_on(d, n * sizeof(dirs[0]));
+            ok = g->directional_steering_dirs_device[d] != NULL &&
+                 ds4_gpu_tensor_write(g->directional_steering_dirs_device[d],
+                                      0,
+                                      dirs,
+                                      n * sizeof(dirs[0])) != 0;
+        }
+    } else if (ok) {
         g->directional_steering_dirs = ds4_gpu_tensor_alloc(n * sizeof(dirs[0]));
         ok = g->directional_steering_dirs != NULL &&
              ds4_gpu_tensor_write(g->directional_steering_dirs, 0, dirs, n * sizeof(dirs[0])) != 0;
@@ -9687,6 +9701,7 @@ static bool metal_graph_load_directional_steering(
         fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
         return false;
     }
+    g->directional_steering_loaded = true;
     g->directional_steering_attn_scale = attn_scale;
     g->directional_steering_ffn_scale = ffn_scale;
     fprintf(stderr, "ds4: directional steering enabled: %s attn=%g ffn=%g\n",
@@ -9695,11 +9710,18 @@ static bool metal_graph_load_directional_steering(
 }
 
 static bool metal_graph_directional_steering_attn_enabled(const ds4_gpu_graph *g) {
-    return g && g->directional_steering_dirs && g->directional_steering_attn_scale != 0.0f;
+    return g && g->directional_steering_loaded && g->directional_steering_attn_scale != 0.0f;
 }
 
 static bool metal_graph_directional_steering_ffn_enabled(const ds4_gpu_graph *g) {
-    return g && g->directional_steering_dirs && g->directional_steering_ffn_scale != 0.0f;
+    return g && g->directional_steering_loaded && g->directional_steering_ffn_scale != 0.0f;
+}
+
+static ds4_gpu_tensor *metal_graph_directional_steering_dirs_for_active_device(ds4_gpu_graph *g) {
+    if (!g || !g->directional_steering_loaded) return NULL;
+    if (!g->layer_sharded) return g->directional_steering_dirs;
+    if (g->active_device < 0 || g->active_device >= g->n_devices) return NULL;
+    return g->directional_steering_dirs_device[g->active_device];
 }
 
 static bool metal_graph_apply_directional_steering(
@@ -9708,9 +9730,11 @@ static bool metal_graph_apply_directional_steering(
         uint32_t          il,
         uint32_t          rows,
         float             scale) {
-    if (!g || !g->directional_steering_dirs || scale == 0.0f) return true;
+    if (!g || !g->directional_steering_loaded || scale == 0.0f) return true;
+    ds4_gpu_tensor *dirs = metal_graph_directional_steering_dirs_for_active_device(g);
+    if (!dirs) return false;
     return ds4_gpu_directional_steering_project_tensor(x,
-                                            g->directional_steering_dirs,
+                                            dirs,
                                             il,
                                             DS4_N_EMBD,
                                             rows,
