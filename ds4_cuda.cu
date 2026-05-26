@@ -10865,8 +10865,10 @@ static int cuda_sparse_moe_upload_model_slice(
             (void)cudaGetLastError();
             return 0;
         }
-        cuda_model_drop_file_pages(offset, bytes);
-        cuda_model_discard_source_pages(model_map, model_size, offset, bytes);
+        if (getenv("DS4_CUDA_SPARSE_MOE_DROP_PAGES") != NULL) {
+            cuda_model_drop_file_pages(offset, bytes);
+            cuda_model_discard_source_pages(model_map, model_size, offset, bytes);
+        }
         return 1;
     }
 
