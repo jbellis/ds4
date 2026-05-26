@@ -34,6 +34,7 @@
 
 #define CUDA_QK_K 256
 #define DS4_CUDA_UNUSED __attribute__((unused))
+#define DS4_CUDA_MAX_DEVICES 8
 
 enum {
     /* attention_decode_mixed_kernel stores raw-window scores plus visible
@@ -49,6 +50,8 @@ struct ds4_gpu_tensor {
     void *ptr;
     uint64_t bytes;
     int owner;
+    int device;
+    int managed;
 };
 
 typedef struct {
@@ -83,21 +86,47 @@ static const char *g_model_device_base;
 static uint64_t g_model_registered_size;
 static int g_model_registered;
 static int g_model_device_owned;
-static int g_model_range_mapping_supported = 1;
 static int g_model_hmm_direct;
 static int g_model_fd = -1;
 static const void *g_model_fd_host_base;
 static int g_model_direct_fd = -1;
 static uint64_t g_model_direct_align = 1;
-static uint64_t g_model_file_size;
-static int g_model_cache_full;
+static DS4_CUDA_UNUSED uint64_t g_model_file_size;
 static cudaStream_t g_model_prefetch_stream;
-static cudaStream_t g_model_upload_stream;
-static cublasHandle_t g_cublas;
-static int g_cublas_ready;
 static int g_quality_mode;
+static int g_cuda_logical_devices[DS4_CUDA_MAX_DEVICES] = {0};
+static int g_cuda_logical_device_count = 1;
+static int g_cuda_current_device;
+static int g_cuda_root_device;
+static int g_cuda_layer_mode;
+static int g_cuda_peer_access[DS4_CUDA_MAX_DEVICES][DS4_CUDA_MAX_DEVICES];
+
+struct cuda_device_state {
+    cublasHandle_t cublas;
+    int cublas_ready;
+    int model_range_mapping_supported;
+    int model_cache_full;
+    int q8_f16_disabled_after_oom;
+    int q8_f16_budget_notice_printed;
+    uint64_t model_range_bytes;
+    uint64_t q8_f16_bytes;
+    uint64_t q8_f32_bytes;
+    void *cuda_tmp;
+    uint64_t cuda_tmp_bytes;
+    cudaStream_t model_upload_stream;
+    void *model_stage_raw[4];
+    void *model_stage[4];
+    cudaEvent_t model_stage_event[4];
+    uint64_t model_stage_bytes;
+    void *model_fallback[4];
+    uint64_t model_fallback_bytes[4];
+    uint32_t model_fallback_next;
+};
+
+static cuda_device_state g_cuda_devices[DS4_CUDA_MAX_DEVICES];
 
 struct cuda_model_range {
+    int device;
     const void *host_base;
     uint64_t offset;
     uint64_t bytes;
@@ -110,12 +139,14 @@ struct cuda_model_range {
 };
 
 struct cuda_model_arena {
+    int device;
     char *device_ptr;
     uint64_t bytes;
     uint64_t used;
 };
 
 struct cuda_q8_f16_range {
+    int device;
     const void *host_base;
     uint64_t offset;
     uint64_t weight_bytes;
@@ -125,6 +156,7 @@ struct cuda_q8_f16_range {
 };
 
 struct cuda_q8_f32_range {
+    int device;
     const void *host_base;
     uint64_t offset;
     uint64_t weight_bytes;
@@ -143,20 +175,14 @@ static std::unordered_map<uint64_t, size_t> g_q8_f32_by_offset;
 static uint64_t g_model_range_bytes;
 static uint64_t g_q8_f16_bytes;
 static uint64_t g_q8_f32_bytes;
-static int g_q8_f16_disabled_after_oom;
-static int g_q8_f16_budget_notice_printed;
 static uint64_t g_model_load_progress_next;
 static double g_model_load_progress_last;
 static int g_model_load_progress_started;
 static int g_model_load_progress_tty;
-static void *g_cuda_tmp;
-static uint64_t g_cuda_tmp_bytes;
-static void *g_model_stage_raw[4];
-static void *g_model_stage[4];
-static cudaEvent_t g_model_stage_event[4];
-static uint64_t g_model_stage_bytes;
+static int g_cuda_preload_cache_only;
 
 static int cuda_ok(cudaError_t err, const char *what);
+extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_on(int logical_device, uint64_t bytes);
 static const char *cuda_model_range_ptr_from_fd(
         const void *model_map,
         uint64_t offset,
@@ -175,13 +201,54 @@ __global__ static void dequant_q8_0_to_f32_kernel(
         uint64_t out_dim,
         uint64_t blocks);
 
+static cuda_device_state *cuda_dev_state(void) {
+    int d = g_cuda_current_device;
+    if (d < 0 || d >= DS4_CUDA_MAX_DEVICES) d = 0;
+    return &g_cuda_devices[d];
+}
+
+static int cuda_physical_device(int logical_device) {
+    if (logical_device < 0 || logical_device >= g_cuda_logical_device_count) return -1;
+    return g_cuda_logical_devices[logical_device];
+}
+
+static int cuda_set_logical_device(int logical_device) {
+    const int phys = cuda_physical_device(logical_device);
+    if (phys < 0) {
+        fprintf(stderr, "ds4: invalid CUDA logical device %d\n", logical_device);
+        return 0;
+    }
+    if (!cuda_ok(cudaSetDevice(phys), "set device")) return 0;
+    g_cuda_current_device = logical_device;
+    return 1;
+}
+
+static int cuda_tensor_device(const ds4_gpu_tensor *t) {
+    if (!t) return g_cuda_root_device;
+    if (t->managed) return t->device;
+    return t->device;
+}
+
+static int cuda_set_tensor_device(const ds4_gpu_tensor *t) {
+    return cuda_set_logical_device(cuda_tensor_device(t));
+}
+
+static cublasHandle_t cuda_cublas_handle(void) {
+    return cuda_dev_state()->cublas;
+}
+
+static int cuda_cublas_ready(void) {
+    return cuda_dev_state()->cublas_ready;
+}
+
 static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
     if (bytes == 0) return NULL;
-    if (g_cuda_tmp_bytes >= bytes) return g_cuda_tmp;
-    if (g_cuda_tmp) {
-        (void)cudaFree(g_cuda_tmp);
-        g_cuda_tmp = NULL;
-        g_cuda_tmp_bytes = 0;
+    cuda_device_state *st = cuda_dev_state();
+    if (st->cuda_tmp_bytes >= bytes) return st->cuda_tmp;
+    if (st->cuda_tmp) {
+        (void)cudaFree(st->cuda_tmp);
+        st->cuda_tmp = NULL;
+        st->cuda_tmp_bytes = 0;
     }
     void *ptr = NULL;
     cudaError_t err = cudaMalloc(&ptr, (size_t)bytes);
@@ -191,9 +258,9 @@ static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
         (void)cudaGetLastError();
         return NULL;
     }
-    g_cuda_tmp = ptr;
-    g_cuda_tmp_bytes = bytes;
-    return g_cuda_tmp;
+    st->cuda_tmp = ptr;
+    st->cuda_tmp_bytes = bytes;
+    return st->cuda_tmp;
 }
 
 static int cuda_attention_score_buffer_fits(uint32_t n_comp) {
@@ -205,6 +272,22 @@ static const char *cuda_model_ptr(const void *model_map, uint64_t offset) {
     return (const char *)model_map + offset;
 }
 
+static int cuda_model_direct_env_enabled(void) {
+    const char *direct_env = getenv("DS4_CUDA_DIRECT_MODEL");
+    return direct_env && direct_env[0];
+}
+
+static int cuda_model_direct_access_ok(void) {
+    if (g_model_device_owned || g_model_registered || g_model_hmm_direct) return 1;
+    return cuda_model_direct_env_enabled();
+}
+
+static const char *cuda_model_fallback_ptr(
+        const void *model_map,
+        uint64_t offset,
+        uint64_t bytes,
+        const char *what);
+
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
     if (g_model_device_owned || g_model_registered) return cuda_model_ptr(model_map, offset);
@@ -213,16 +296,17 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
         getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL) {
         return cuda_model_ptr(model_map, offset);
     }
-    const char *direct_env = getenv("DS4_CUDA_DIRECT_MODEL");
-    if (direct_env && direct_env[0]) return cuda_model_ptr(model_map, offset);
+    if (cuda_model_direct_env_enabled()) return cuda_model_ptr(model_map, offset);
 
     const uint64_t end = offset + bytes;
     auto exact = g_model_range_by_offset.find(offset);
     if (exact != g_model_range_by_offset.end()) {
         const cuda_model_range &r = g_model_ranges[exact->second];
-        if (r.host_base == model_map && end >= offset && bytes <= r.bytes) return r.device_ptr;
+        if (r.device == g_cuda_current_device &&
+            r.host_base == model_map && end >= offset && bytes <= r.bytes) return r.device_ptr;
     }
     for (const cuda_model_range &r : g_model_ranges) {
+        if (r.device != g_cuda_current_device) continue;
         if (r.host_base == model_map && offset >= r.offset && end >= offset && end <= r.offset + r.bytes) {
             return r.device_ptr + (offset - r.offset);
         }
@@ -240,8 +324,11 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
         if (fd_ptr) return fd_ptr;
     }
 
+    if (g_cuda_preload_cache_only) return NULL;
+
     cudaError_t err = cudaSuccess;
-    if (g_model_range_mapping_supported) {
+    cuda_device_state *st = cuda_dev_state();
+    if (st->model_range_mapping_supported) {
         const long page_sz_l = sysconf(_SC_PAGESIZE);
         const uint64_t page_sz = page_sz_l > 0 ? (uint64_t)page_sz_l : 4096u;
         const uintptr_t host_addr = (uintptr_t)((const char *)model_map + offset);
@@ -256,7 +343,7 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
             err = cudaHostGetDevicePointer(&reg_dev, (void *)reg_addr, 0);
             if (err == cudaSuccess && reg_dev) {
                 char *dev_ptr = (char *)reg_dev + reg_delta;
-                g_model_ranges.push_back({model_map, offset, bytes, dev_ptr, (void *)reg_addr, (char *)reg_dev, reg_bytes, 1, 0});
+                g_model_ranges.push_back({g_cuda_current_device, model_map, offset, bytes, dev_ptr, (void *)reg_addr, (char *)reg_dev, reg_bytes, 1, 0});
                 g_model_range_by_offset[offset] = g_model_ranges.size() - 1u;
                 if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
                     fprintf(stderr, "ds4: CUDA mapped %s %.2f MiB\n",
@@ -270,15 +357,25 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
             (void)cudaHostUnregister((void *)reg_addr);
             (void)cudaGetLastError();
         } else {
-            if (err == cudaErrorNotSupported || err == cudaErrorInvalidValue) g_model_range_mapping_supported = 0;
+            if (err == cudaErrorNotSupported || err == cudaErrorInvalidValue) st->model_range_mapping_supported = 0;
             (void)cudaGetLastError();
         }
+    }
+
+    if (g_cuda_layer_mode && st->model_cache_full) {
+        const char *fallback = cuda_model_fallback_ptr(model_map, offset, bytes, what);
+        if (fallback) return fallback;
     }
 
     void *dev = NULL;
     err = cudaMalloc(&dev, (size_t)bytes);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
+        st->model_cache_full = 1;
+        if (g_cuda_layer_mode) {
+            const char *fallback = cuda_model_fallback_ptr(model_map, offset, bytes, what);
+            if (fallback) return fallback;
+        }
         fprintf(stderr, "ds4: CUDA model range alloc failed for %s (%.2f MiB): %s\n",
                 what ? what : "weights", (double)bytes / 1048576.0, cudaGetErrorString(err));
         return NULL;
@@ -300,25 +397,27 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
             return NULL;
         }
     }
-    g_model_ranges.push_back({model_map, offset, bytes, (char *)dev, NULL, NULL, 0, 0, 0});
+    g_model_ranges.push_back({g_cuda_current_device, model_map, offset, bytes, (char *)dev, NULL, NULL, 0, 0, 0});
     g_model_range_by_offset[offset] = g_model_ranges.size() - 1u;
+    st->model_range_bytes += bytes;
     g_model_range_bytes += bytes;
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         fprintf(stderr, "ds4: CUDA cached %s %.2f MiB (total %.2f GiB)\n",
                 what ? what : "weights",
                 (double)bytes / 1048576.0,
-                (double)g_model_range_bytes / 1073741824.0);
+                (double)st->model_range_bytes / 1073741824.0);
     }
     return (const char *)dev;
 }
 
 static int cuda_model_range_is_cached(const void *model_map, uint64_t offset, uint64_t bytes) {
     if (bytes == 0) return 1;
-    if (g_model_device_owned || g_model_registered) return 1;
+    if (!g_cuda_layer_mode && (g_model_device_owned || g_model_registered)) return 1;
 
     const uint64_t end = offset + bytes;
     if (end < offset) return 0;
     for (const cuda_model_range &r : g_model_ranges) {
+        if (r.device != g_cuda_current_device) continue;
         if (r.host_base == model_map &&
             offset >= r.offset &&
             end <= r.offset + r.bytes) {
@@ -339,12 +438,18 @@ static int cuda_model_range_is_cached(const void *model_map, uint64_t offset, ui
 }
 
 static void cuda_q8_f16_cache_release_all(void) {
+    const int saved = g_cuda_current_device;
     for (const cuda_q8_f16_range &r : g_q8_f16_ranges) {
+        (void)cuda_set_logical_device(r.device);
         (void)cudaFree(r.device_ptr);
     }
     g_q8_f16_ranges.clear();
     g_q8_f16_by_offset.clear();
     g_q8_f16_bytes = 0;
+    for (int i = 0; i < DS4_CUDA_MAX_DEVICES; i++) {
+        g_cuda_devices[i].q8_f16_bytes = 0;
+    }
+    (void)cuda_set_logical_device(saved);
 }
 
 static uint64_t cuda_parse_mib_env(const char *name, int *present) {
@@ -390,15 +495,16 @@ static void cuda_q8_f16_cache_budget_notice(
         uint64_t total_bytes,
         uint64_t reserve_bytes,
         uint64_t limit_bytes) {
-    if (g_q8_f16_budget_notice_printed && getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE") == NULL) return;
-    g_q8_f16_budget_notice_printed = 1;
+    cuda_device_state *st = cuda_dev_state();
+    if (st->q8_f16_budget_notice_printed && getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE") == NULL) return;
+    st->q8_f16_budget_notice_printed = 1;
     if (limit_bytes != UINT64_MAX && free_bytes == 0 && total_bytes == 0 && reserve_bytes == 0) {
         fprintf(stderr,
                 "ds4: CUDA q8 fp16 cache %s; using q8 kernels "
                 "(request=%.2f MiB cached=%.2f GiB limit=%.2f GiB)\n",
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)st->q8_f16_bytes / 1073741824.0,
                 (double)limit_bytes / 1073741824.0);
     } else if (limit_bytes == UINT64_MAX) {
         fprintf(stderr,
@@ -406,7 +512,7 @@ static void cuda_q8_f16_cache_budget_notice(
                 "(request=%.2f MiB cached=%.2f GiB free=%.2f GiB reserve=%.2f GiB total=%.2f GiB)\n",
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)st->q8_f16_bytes / 1073741824.0,
                 (double)free_bytes / 1073741824.0,
                 (double)reserve_bytes / 1073741824.0,
                 (double)total_bytes / 1073741824.0);
@@ -416,7 +522,7 @@ static void cuda_q8_f16_cache_budget_notice(
                 "(request=%.2f MiB cached=%.2f GiB limit=%.2f GiB free=%.2f GiB reserve=%.2f GiB total=%.2f GiB)\n",
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)st->q8_f16_bytes / 1073741824.0,
                 (double)limit_bytes / 1073741824.0,
                 (double)free_bytes / 1073741824.0,
                 (double)reserve_bytes / 1073741824.0,
@@ -426,9 +532,10 @@ static void cuda_q8_f16_cache_budget_notice(
 
 static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *label) {
     (void)label;
+    cuda_device_state *st = cuda_dev_state();
     const uint64_t limit = cuda_q8_f16_cache_limit_bytes();
     if (limit == 0) return 0;
-    if (g_q8_f16_bytes > limit || request_bytes > limit - g_q8_f16_bytes) {
+    if (st->q8_f16_bytes > limit || request_bytes > limit - st->q8_f16_bytes) {
         cuda_q8_f16_cache_budget_notice("limit reached", request_bytes, 0, 0, 0, limit);
         return 0;
     }
@@ -457,15 +564,16 @@ static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *labe
 }
 
 static void cuda_q8_f16_cache_disable_after_failure(const char *what, uint64_t request_bytes) {
-    if (!g_q8_f16_disabled_after_oom) {
+    cuda_device_state *st = cuda_dev_state();
+    if (!st->q8_f16_disabled_after_oom) {
         fprintf(stderr,
                 "ds4: CUDA q8 fp16 cache disabled after %s "
                 "(request=%.2f MiB cached=%.2f GiB); using q8 kernels\n",
                 what ? what : "allocation failure",
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0);
+                (double)st->q8_f16_bytes / 1073741824.0);
     }
-    g_q8_f16_disabled_after_oom = 1;
+    st->q8_f16_disabled_after_oom = 1;
     if (!g_q8_f16_ranges.empty()) {
         (void)cudaDeviceSynchronize();
         cuda_q8_f16_cache_release_all();
@@ -475,7 +583,7 @@ static void cuda_q8_f16_cache_disable_after_failure(const char *what, uint64_t r
 
 static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_t out_dim) {
     if (g_quality_mode) return 0;
-    if (g_q8_f16_disabled_after_oom) return 0;
+    if (cuda_dev_state()->q8_f16_disabled_after_oom) return 0;
     if (getenv("DS4_CUDA_NO_Q8_F16_CACHE") != NULL) return 0;
     if (cuda_q8_f16_cache_limit_bytes() == 0) return 0;
     if (getenv("DS4_CUDA_Q8_F16_ALL") != NULL) return 1;
@@ -543,7 +651,16 @@ static const __half *cuda_q8_f16_ptr(
     auto exact = g_q8_f16_by_offset.find(offset);
     if (exact != g_q8_f16_by_offset.end()) {
         const cuda_q8_f16_range &r = g_q8_f16_ranges[exact->second];
-        if (r.host_base == model_map && r.weight_bytes == weight_bytes &&
+        if (r.device == g_cuda_current_device &&
+            r.host_base == model_map && r.weight_bytes == weight_bytes &&
+            r.in_dim == in_dim && r.out_dim == out_dim) {
+            return r.device_ptr;
+        }
+    }
+    for (const cuda_q8_f16_range &r : g_q8_f16_ranges) {
+        if (r.device == g_cuda_current_device &&
+            r.host_base == model_map && r.offset == offset &&
+            r.weight_bytes == weight_bytes &&
             r.in_dim == in_dim && r.out_dim == out_dim) {
             return r.device_ptr;
         }
@@ -577,13 +694,15 @@ static const __half *cuda_q8_f16_ptr(
         cuda_q8_f16_cache_disable_after_failure("dequant launch failure", out_bytes);
         return NULL;
     }
-    g_q8_f16_ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev});
+    cuda_device_state *st = cuda_dev_state();
+    g_q8_f16_ranges.push_back({g_cuda_current_device, model_map, offset, weight_bytes, in_dim, out_dim, dev});
     g_q8_f16_by_offset[offset] = g_q8_f16_ranges.size() - 1u;
+    st->q8_f16_bytes += out_bytes;
     g_q8_f16_bytes += out_bytes;
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         fprintf(stderr, "ds4: CUDA cached q8 fp16 %.2f MiB (total %.2f GiB)\n",
                 (double)out_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0);
+                (double)st->q8_f16_bytes / 1073741824.0);
     }
     return dev;
 }
@@ -598,7 +717,16 @@ static float *cuda_q8_f32_ptr(
     auto exact = g_q8_f32_by_offset.find(offset);
     if (exact != g_q8_f32_by_offset.end()) {
         const cuda_q8_f32_range &r = g_q8_f32_ranges[exact->second];
-        if (r.host_base == model_map && r.weight_bytes == weight_bytes &&
+        if (r.device == g_cuda_current_device &&
+            r.host_base == model_map && r.weight_bytes == weight_bytes &&
+            r.in_dim == in_dim && r.out_dim == out_dim) {
+            return r.device_ptr;
+        }
+    }
+    for (const cuda_q8_f32_range &r : g_q8_f32_ranges) {
+        if (r.device == g_cuda_current_device &&
+            r.host_base == model_map && r.offset == offset &&
+            r.weight_bytes == weight_bytes &&
             r.in_dim == in_dim && r.out_dim == out_dim) {
             return r.device_ptr;
         }
@@ -628,13 +756,15 @@ static float *cuda_q8_f32_ptr(
         (void)cudaFree(dev);
         return NULL;
     }
-    g_q8_f32_ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev});
+    cuda_device_state *st = cuda_dev_state();
+    g_q8_f32_ranges.push_back({g_cuda_current_device, model_map, offset, weight_bytes, in_dim, out_dim, dev});
     g_q8_f32_by_offset[offset] = g_q8_f32_ranges.size() - 1u;
+    st->q8_f32_bytes += out_bytes;
     g_q8_f32_bytes += out_bytes;
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         fprintf(stderr, "ds4: CUDA cached q8 fp32 %.2f MiB (total %.2f GiB)\n",
                 (double)out_bytes / 1048576.0,
-                (double)g_q8_f32_bytes / 1073741824.0);
+                (double)st->q8_f32_bytes / 1073741824.0);
     }
     return dev;
 }
@@ -823,12 +953,12 @@ static void cuda_model_drop_file_pages(uint64_t offset, uint64_t bytes) {
 #endif
 }
 
-static uint64_t cuda_round_down(uint64_t v, uint64_t align) {
+static DS4_CUDA_UNUSED uint64_t cuda_round_down(uint64_t v, uint64_t align) {
     if (align <= 1) return v;
     return (v / align) * align;
 }
 
-static uint64_t cuda_round_up(uint64_t v, uint64_t align) {
+static DS4_CUDA_UNUSED uint64_t cuda_round_up(uint64_t v, uint64_t align) {
     if (align <= 1) return v;
     const uint64_t rem = v % align;
     return rem == 0 ? v : v + (align - rem);
@@ -842,21 +972,22 @@ static void *cuda_align_ptr(void *ptr, uint64_t align) {
 }
 
 static int cuda_model_stage_pool_alloc(uint64_t bytes) {
-    if (g_model_stage_bytes >= bytes) return 1;
+    cuda_device_state *st = cuda_dev_state();
+    if (st->model_stage_bytes >= bytes) return 1;
     for (size_t i = 0; i < 4; i++) {
-        if (g_model_stage_event[i]) {
-            (void)cudaEventDestroy(g_model_stage_event[i]);
-            g_model_stage_event[i] = NULL;
+        if (st->model_stage_event[i]) {
+            (void)cudaEventDestroy(st->model_stage_event[i]);
+            st->model_stage_event[i] = NULL;
         }
-        if (g_model_stage_raw[i]) {
-            (void)cudaFreeHost(g_model_stage_raw[i]);
-            g_model_stage_raw[i] = NULL;
-            g_model_stage[i] = NULL;
+        if (st->model_stage_raw[i]) {
+            (void)cudaFreeHost(st->model_stage_raw[i]);
+            st->model_stage_raw[i] = NULL;
+            st->model_stage[i] = NULL;
         }
     }
-    g_model_stage_bytes = 0;
-    if (!g_model_upload_stream) {
-        cudaError_t err = cudaStreamCreateWithFlags(&g_model_upload_stream, cudaStreamNonBlocking);
+    st->model_stage_bytes = 0;
+    if (!st->model_upload_stream) {
+        cudaError_t err = cudaStreamCreateWithFlags(&st->model_upload_stream, cudaStreamNonBlocking);
         if (err != cudaSuccess) {
             fprintf(stderr, "ds4: CUDA model upload stream creation failed: %s\n", cudaGetErrorString(err));
             (void)cudaGetLastError();
@@ -864,21 +995,21 @@ static int cuda_model_stage_pool_alloc(uint64_t bytes) {
         }
     }
     for (size_t i = 0; i < 4; i++) {
-        cudaError_t err = cudaMallocHost(&g_model_stage_raw[i], (size_t)bytes);
+        cudaError_t err = cudaMallocHost(&st->model_stage_raw[i], (size_t)bytes);
         if (err != cudaSuccess) {
             fprintf(stderr, "ds4: CUDA pinned model staging allocation failed: %s\n", cudaGetErrorString(err));
             (void)cudaGetLastError();
             return 0;
         }
-        g_model_stage[i] = cuda_align_ptr(g_model_stage_raw[i], g_model_direct_align);
-        err = cudaEventCreateWithFlags(&g_model_stage_event[i], cudaEventDisableTiming);
+        st->model_stage[i] = cuda_align_ptr(st->model_stage_raw[i], g_model_direct_align);
+        err = cudaEventCreateWithFlags(&st->model_stage_event[i], cudaEventDisableTiming);
         if (err != cudaSuccess) {
             fprintf(stderr, "ds4: CUDA model staging event creation failed: %s\n", cudaGetErrorString(err));
             (void)cudaGetLastError();
             return 0;
         }
     }
-    g_model_stage_bytes = bytes;
+    st->model_stage_bytes = bytes;
     return 1;
 }
 
@@ -946,6 +1077,13 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
     return gb * 1073741824ull;
 }
 
+static uint64_t cuda_model_cache_reserve_bytes(void) {
+    int present = 0;
+    const uint64_t env_reserve = cuda_parse_mib_env("DS4_CUDA_WEIGHT_CACHE_RESERVE_MB", &present);
+    if (present) return env_reserve;
+    return g_cuda_layer_mode ? 3072ull * 1048576ull : 0;
+}
+
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
     uint64_t mb = 1792;
     const char *env = getenv("DS4_CUDA_WEIGHT_ARENA_CHUNK_MB");
@@ -966,11 +1104,13 @@ static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
 
 static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     if (bytes == 0) return NULL;
-    if (g_model_cache_full) return NULL;
+    cuda_device_state *st = cuda_dev_state();
+    if (st->model_cache_full) return NULL;
     const uint64_t align = 256u;
     const uint64_t aligned = (bytes + align - 1u) & ~(align - 1u);
 
     for (cuda_model_arena &a : g_model_arenas) {
+        if (a.device != g_cuda_current_device) continue;
         const uint64_t used = (a.used + align - 1u) & ~(align - 1u);
         if (used <= a.bytes && aligned <= a.bytes - used) {
             char *ptr = a.device_ptr + used;
@@ -980,9 +1120,23 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
     }
 
     const uint64_t limit = cuda_model_cache_limit_bytes();
-    if (g_model_range_bytes > limit || aligned > limit - g_model_range_bytes) return NULL;
+    if (st->model_range_bytes > limit || aligned > limit - st->model_range_bytes) return NULL;
 
     const uint64_t chunk = cuda_model_arena_chunk_bytes(aligned);
+    const uint64_t reserve = cuda_model_cache_reserve_bytes();
+    if (reserve != 0) {
+        size_t free_b = 0;
+        size_t total_b = 0;
+        cudaError_t info_err = cudaMemGetInfo(&free_b, &total_b);
+        if (info_err == cudaSuccess) {
+            if ((uint64_t)free_b <= reserve || chunk > (uint64_t)free_b - reserve) {
+                st->model_cache_full = 1;
+                return NULL;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
     void *dev = NULL;
     cudaError_t err = cudaMalloc(&dev, (size_t)chunk);
     if (err != cudaSuccess) {
@@ -991,18 +1145,106 @@ static char *cuda_model_arena_alloc(uint64_t bytes, const char *what) {
                 (double)chunk / 1048576.0,
                 cudaGetErrorString(err));
         (void)cudaGetLastError();
-        g_model_cache_full = 1;
+        st->model_cache_full = 1;
         return NULL;
     }
-    g_model_arenas.push_back({(char *)dev, chunk, aligned});
+    g_model_arenas.push_back({g_cuda_current_device, (char *)dev, chunk, aligned});
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         uint64_t arena_bytes = 0;
-        for (const cuda_model_arena &a : g_model_arenas) arena_bytes += a.bytes;
+        for (const cuda_model_arena &a : g_model_arenas) {
+            if (a.device == g_cuda_current_device) arena_bytes += a.bytes;
+        }
         fprintf(stderr, "ds4: CUDA model arena allocated %.2f MiB (arenas %.2f GiB)\n",
                 (double)chunk / 1048576.0,
                 (double)arena_bytes / 1073741824.0);
     }
     return (char *)dev;
+}
+
+static const char *cuda_model_fallback_ptr(
+        const void *model_map,
+        uint64_t offset,
+        uint64_t bytes,
+        const char *what) {
+    if (!model_map || bytes == 0) return NULL;
+    cuda_device_state *st = cuda_dev_state();
+    const uint32_t slot = st->model_fallback_next++ % 4u;
+    if (st->model_fallback[slot]) {
+        cudaError_t sync_err = cudaDeviceSynchronize();
+        if (sync_err != cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA fallback weight sync failed for %s: %s\n",
+                    what ? what : "weights",
+                    cudaGetErrorString(sync_err));
+            (void)cudaGetLastError();
+            return NULL;
+        }
+    }
+    if (st->model_fallback_bytes[slot] < bytes) {
+        if (st->model_fallback[slot]) {
+            (void)cudaFree(st->model_fallback[slot]);
+            st->model_fallback[slot] = NULL;
+            st->model_fallback_bytes[slot] = 0;
+        }
+        void *dev = NULL;
+        cudaError_t err = cudaMalloc(&dev, (size_t)bytes);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA fallback weight alloc failed for %s (%.2f MiB): %s\n",
+                    what ? what : "weights",
+                    (double)bytes / 1048576.0,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return NULL;
+        }
+        st->model_fallback[slot] = dev;
+        st->model_fallback_bytes[slot] = bytes;
+    }
+    const uint64_t chunk = cuda_model_copy_chunk_bytes();
+    const uint64_t stage_bytes = chunk + (g_model_direct_align > 1 ? g_model_direct_align : 1);
+    if (g_model_fd >= 0 && model_map == g_model_fd_host_base) {
+        if (!cuda_model_stage_pool_alloc(stage_bytes)) return NULL;
+        for (uint64_t copied = 0; copied < bytes; copied += chunk) {
+            const uint64_t n = (bytes - copied < chunk) ? (bytes - copied) : chunk;
+            const char *payload = NULL;
+            if (!cuda_model_stage_read(st->model_stage[0],
+                                       stage_bytes,
+                                       offset + copied,
+                                       n,
+                                       &payload)) {
+                fprintf(stderr, "ds4: CUDA fallback model read failed for %s at %.2f/%.2f MiB\n",
+                        what ? what : "weights",
+                        (double)copied / 1048576.0,
+                        (double)bytes / 1048576.0);
+                return NULL;
+            }
+            cudaError_t err = cudaMemcpy((char *)st->model_fallback[slot] + copied,
+                                         payload,
+                                         (size_t)n,
+                                         cudaMemcpyHostToDevice);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "ds4: CUDA fallback weight copy failed for %s at %.2f/%.2f MiB: %s\n",
+                        what ? what : "weights",
+                        (double)copied / 1048576.0,
+                        (double)bytes / 1048576.0,
+                        cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                return NULL;
+            }
+        }
+    } else {
+        cudaError_t err = cudaMemcpy(st->model_fallback[slot],
+                                     (const char *)model_map + offset,
+                                     (size_t)bytes,
+                                     cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA fallback weight copy failed for %s (%.2f MiB): %s\n",
+                    what ? what : "weights",
+                    (double)bytes / 1048576.0,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return NULL;
+        }
+    }
+    return (const char *)st->model_fallback[slot];
 }
 
 static const char *cuda_model_range_ptr_from_fd(
@@ -1012,21 +1254,22 @@ static const char *cuda_model_range_ptr_from_fd(
         const char *what) {
     if (g_model_fd < 0 || bytes == 0) return NULL;
     if (g_model_fd_host_base != NULL && model_map != g_model_fd_host_base) return NULL;
+    cuda_device_state *st = cuda_dev_state();
     const uint64_t limit = cuda_model_cache_limit_bytes();
-    if (g_model_range_bytes > limit || bytes > limit - g_model_range_bytes) {
+    if (st->model_range_bytes > limit || bytes > limit - st->model_range_bytes) {
         if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
             fprintf(stderr, "ds4: CUDA direct %s %.2f MiB (cache budget %.2f GiB exhausted)\n",
                     what ? what : "weights",
                     (double)bytes / 1048576.0,
                     (double)limit / 1073741824.0);
         }
-        return cuda_model_ptr(model_map, offset);
+        return cuda_model_direct_access_ok() ? cuda_model_ptr(model_map, offset) : NULL;
     }
 
     char *dev = cuda_model_arena_alloc(bytes, what);
     if (!dev) {
         if (getenv("DS4_CUDA_STRICT_WEIGHT_CACHE") != NULL) return NULL;
-        return cuda_model_ptr(model_map, offset);
+        return cuda_model_direct_access_ok() ? cuda_model_ptr(model_map, offset) : NULL;
     }
     cudaError_t err = cudaSuccess;
 
@@ -1040,7 +1283,7 @@ static const char *cuda_model_range_ptr_from_fd(
         const uint64_t n = (bytes - copied < chunk) ? (bytes - copied) : chunk;
         const uint64_t bi = chunk_idx % 4u;
         if (chunk_idx >= 4u) {
-            err = cudaEventSynchronize(g_model_stage_event[bi]);
+            err = cudaEventSynchronize(st->model_stage_event[bi]);
             if (err != cudaSuccess) {
                 fprintf(stderr, "ds4: CUDA model staging wait failed for %s: %s\n",
                         what ? what : "weights", cudaGetErrorString(err));
@@ -1049,7 +1292,7 @@ static const char *cuda_model_range_ptr_from_fd(
             }
         }
         const char *payload = NULL;
-        if (!cuda_model_stage_read(g_model_stage[bi], g_model_stage_bytes,
+        if (!cuda_model_stage_read(st->model_stage[bi], st->model_stage_bytes,
                                    offset + copied, n, &payload)) {
             fprintf(stderr, "ds4: CUDA model range read failed for %s at %.2f MiB: %s\n",
                     what ? what : "weights",
@@ -1058,7 +1301,7 @@ static const char *cuda_model_range_ptr_from_fd(
             return NULL;
         }
         err = cudaMemcpyAsync(dev + copied, payload, (size_t)n,
-                              cudaMemcpyHostToDevice, g_model_upload_stream);
+                              cudaMemcpyHostToDevice, st->model_upload_stream);
         if (err != cudaSuccess) {
             fprintf(stderr, "ds4: CUDA model range copy failed for %s at %.2f MiB: %s\n",
                     what ? what : "weights",
@@ -1067,7 +1310,7 @@ static const char *cuda_model_range_ptr_from_fd(
             (void)cudaGetLastError();
             return NULL;
         }
-        err = cudaEventRecord(g_model_stage_event[bi], g_model_upload_stream);
+        err = cudaEventRecord(st->model_stage_event[bi], st->model_upload_stream);
         if (err != cudaSuccess) {
             fprintf(stderr, "ds4: CUDA model staging record failed for %s: %s\n",
                     what ? what : "weights", cudaGetErrorString(err));
@@ -1077,10 +1320,10 @@ static const char *cuda_model_range_ptr_from_fd(
         cuda_model_drop_file_pages(offset + copied, n);
         cuda_model_discard_source_pages(model_map, g_model_registered_size, offset + copied, n);
         copied += n;
-        cuda_model_load_progress_note(g_model_range_bytes + copied);
+        cuda_model_load_progress_note(st->model_range_bytes + copied);
         chunk_idx++;
     }
-    err = cudaStreamSynchronize(g_model_upload_stream);
+    err = cudaStreamSynchronize(st->model_upload_stream);
     if (err != cudaSuccess) {
         fprintf(stderr, "ds4: CUDA model range upload sync failed for %s: %s\n",
                 what ? what : "weights", cudaGetErrorString(err));
@@ -1088,15 +1331,16 @@ static const char *cuda_model_range_ptr_from_fd(
         return NULL;
     }
 
-    g_model_ranges.push_back({model_map, offset, bytes, dev, NULL, NULL, 0, 0, 1});
+    g_model_ranges.push_back({g_cuda_current_device, model_map, offset, bytes, dev, NULL, NULL, 0, 0, 1});
     g_model_range_by_offset[offset] = g_model_ranges.size() - 1u;
+    st->model_range_bytes += bytes;
     g_model_range_bytes += bytes;
-    cuda_model_load_progress_note(g_model_range_bytes);
+    cuda_model_load_progress_note(st->model_range_bytes);
     if (getenv("DS4_CUDA_WEIGHT_CACHE_VERBOSE")) {
         fprintf(stderr, "ds4: CUDA fd-cached %s %.2f MiB (total %.2f GiB)\n",
                 what ? what : "weights",
                 (double)bytes / 1048576.0,
-                (double)g_model_range_bytes / 1073741824.0);
+                (double)st->model_range_bytes / 1073741824.0);
     }
     return (const char *)dev;
 }
@@ -1189,20 +1433,28 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
 }
 
 static void cuda_model_range_release_all(void) {
+    const int saved = g_cuda_current_device;
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
         } else if (r.device_ptr && !r.arena_allocated) {
+            (void)cuda_set_logical_device(r.device);
             (void)cudaFree(r.device_ptr);
         }
     }
     for (const cuda_model_arena &a : g_model_arenas) {
+        (void)cuda_set_logical_device(a.device);
         if (a.device_ptr) (void)cudaFree(a.device_ptr);
     }
     g_model_arenas.clear();
     g_model_ranges.clear();
     g_model_range_by_offset.clear();
     g_model_range_bytes = 0;
+    for (int i = 0; i < DS4_CUDA_MAX_DEVICES; i++) {
+        g_cuda_devices[i].model_range_bytes = 0;
+        g_cuda_devices[i].model_cache_full = 0;
+    }
+    (void)cuda_set_logical_device(saved);
     cuda_model_load_progress_reset();
 }
 
@@ -1212,65 +1464,175 @@ static int cublas_ok(cublasStatus_t st, const char *what) {
     return 0;
 }
 
-extern "C" int ds4_gpu_init(void) {
-    int dev = 0;
-    if (!cuda_ok(cudaSetDevice(dev), "set device")) return 0;
-    cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-        fprintf(stderr, "ds4: CUDA backend initialized on %s (sm_%d%d)\n",
-                prop.name, prop.major, prop.minor);
+static int cuda_parse_logical_devices(void) {
+    g_cuda_logical_device_count = 1;
+    g_cuda_logical_devices[0] = 0;
+    g_cuda_root_device = 0;
+    g_cuda_layer_mode = 0;
+
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    g_cuda_layer_mode = plan && strcmp(plan, "layer") == 0;
+
+    const char *env = getenv("DS4_CUDA_DEVICES");
+    if (env && env[0]) {
+        int count = 0;
+        const char *p = env;
+        while (*p) {
+            if (count >= DS4_CUDA_MAX_DEVICES) {
+                fprintf(stderr, "ds4: DS4_CUDA_DEVICES supports at most %d devices\n", DS4_CUDA_MAX_DEVICES);
+                return 0;
+            }
+            char *end = NULL;
+            long v = strtol(p, &end, 10);
+            if (end == p || v < 0 || v > INT_MAX) {
+                fprintf(stderr, "ds4: invalid DS4_CUDA_DEVICES entry near '%s'\n", p);
+                return 0;
+            }
+            g_cuda_logical_devices[count++] = (int)v;
+            if (*end == ',') {
+                p = end + 1;
+                if (!*p) {
+                    fprintf(stderr, "ds4: DS4_CUDA_DEVICES has a trailing comma\n");
+                    return 0;
+                }
+            } else if (*end == '\0') {
+                p = end;
+            } else {
+                fprintf(stderr, "ds4: invalid DS4_CUDA_DEVICES separator near '%s'\n", end);
+                return 0;
+            }
+        }
+        if (count > 0) g_cuda_logical_device_count = count;
     }
-    if (!g_cublas_ready) {
-        if (!cublas_ok(cublasCreate(&g_cublas), "create handle")) return 0;
-        const cublasMath_t math_mode =
-            (g_quality_mode || getenv("DS4_CUDA_NO_TF32") != NULL)
-                ? CUBLAS_DEFAULT_MATH
-                : CUBLAS_TF32_TENSOR_OP_MATH;
-        (void)cublasSetMathMode(g_cublas, math_mode);
-        g_cublas_ready = 1;
+
+    g_cuda_root_device = g_cuda_logical_device_count - 1;
+    const char *root_env = getenv("DS4_CUDA_ROOT");
+    if (root_env && root_env[0]) {
+        char *end = NULL;
+        long v = strtol(root_env, &end, 10);
+        if (end == root_env || *end != '\0' || v < 0 || v >= g_cuda_logical_device_count) {
+            fprintf(stderr, "ds4: invalid DS4_CUDA_ROOT '%s'\n", root_env);
+            return 0;
+        }
+        g_cuda_root_device = (int)v;
+    }
+
+    if (!g_cuda_layer_mode && g_cuda_logical_device_count > 1) {
+        fprintf(stderr, "ds4: ignoring extra DS4_CUDA_DEVICES because DS4_CUDA_PLAN=layer is not set\n");
+        g_cuda_logical_device_count = 1;
+        g_cuda_root_device = 0;
     }
     return 1;
 }
 
+extern "C" int ds4_gpu_init(void) {
+    if (!cuda_parse_logical_devices()) return 0;
+    int device_count = 0;
+    if (!cuda_ok(cudaGetDeviceCount(&device_count), "get device count")) return 0;
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        const int phys = g_cuda_logical_devices[i];
+        if (phys < 0 || phys >= device_count) {
+            fprintf(stderr, "ds4: CUDA logical device %d maps to unavailable physical device %d\n", i, phys);
+            return 0;
+        }
+    }
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        if (!cuda_set_logical_device(i)) return 0;
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, g_cuda_logical_devices[i]) == cudaSuccess) {
+            fprintf(stderr, "ds4: CUDA backend logical device %d initialized on %s (physical %d, sm_%d%d)\n",
+                    i, prop.name, g_cuda_logical_devices[i], prop.major, prop.minor);
+        }
+        cuda_device_state *st = cuda_dev_state();
+        if (!st->cublas_ready) {
+            if (!cublas_ok(cublasCreate(&st->cublas), "create handle")) return 0;
+            st->cublas_ready = 1;
+        }
+        const cublasMath_t math_mode =
+            (g_quality_mode || getenv("DS4_CUDA_NO_TF32") != NULL)
+                ? CUBLAS_DEFAULT_MATH
+                : CUBLAS_TF32_TENSOR_OP_MATH;
+        (void)cublasSetMathMode(st->cublas, math_mode);
+        st->model_range_mapping_supported = 1;
+    }
+    memset(g_cuda_peer_access, 0, sizeof(g_cuda_peer_access));
+    for (int dst = 0; dst < g_cuda_logical_device_count; dst++) {
+        if (!cuda_set_logical_device(dst)) return 0;
+        for (int src = 0; src < g_cuda_logical_device_count; src++) {
+            if (src == dst) {
+                g_cuda_peer_access[dst][src] = 1;
+                continue;
+            }
+            int can = 0;
+            cudaError_t err = cudaDeviceCanAccessPeer(&can,
+                                                      g_cuda_logical_devices[dst],
+                                                      g_cuda_logical_devices[src]);
+            if (err == cudaSuccess && can) {
+                err = cudaDeviceEnablePeerAccess(g_cuda_logical_devices[src], 0);
+                if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled) {
+                    g_cuda_peer_access[dst][src] = 1;
+                }
+                if (err == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            } else if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+    if (!cuda_set_logical_device(g_cuda_root_device)) return 0;
+    return 1;
+}
+
 extern "C" void ds4_gpu_cleanup(void) {
-    (void)cudaDeviceSynchronize();
-    if (g_cublas_ready) {
-        (void)cublasDestroy(g_cublas);
-        g_cublas_ready = 0;
-        g_cublas = NULL;
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        if (cuda_set_logical_device(i)) (void)cudaDeviceSynchronize();
     }
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
-    g_q8_f16_disabled_after_oom = 0;
-    g_q8_f16_budget_notice_printed = 0;
     for (const cuda_q8_f32_range &r : g_q8_f32_ranges) {
+        (void)cuda_set_logical_device(r.device);
         (void)cudaFree(r.device_ptr);
     }
     g_q8_f32_ranges.clear();
     g_q8_f32_by_offset.clear();
     g_q8_f32_bytes = 0;
-    if (g_cuda_tmp) {
-        (void)cudaFree(g_cuda_tmp);
-        g_cuda_tmp = NULL;
-        g_cuda_tmp_bytes = 0;
-    }
-    for (size_t i = 0; i < 4; i++) {
-        if (g_model_stage_event[i]) {
-            (void)cudaEventDestroy(g_model_stage_event[i]);
-            g_model_stage_event[i] = NULL;
+    for (int d = 0; d < DS4_CUDA_MAX_DEVICES; d++) {
+        cuda_device_state *st = &g_cuda_devices[d];
+        if (d < g_cuda_logical_device_count) (void)cuda_set_logical_device(d);
+        if (st->cublas_ready) {
+            (void)cublasDestroy(st->cublas);
+            st->cublas_ready = 0;
+            st->cublas = NULL;
         }
-        if (g_model_stage_raw[i]) {
-            (void)cudaFreeHost(g_model_stage_raw[i]);
-            g_model_stage_raw[i] = NULL;
-            g_model_stage[i] = NULL;
+        if (st->cuda_tmp) {
+            (void)cudaFree(st->cuda_tmp);
+            st->cuda_tmp = NULL;
+            st->cuda_tmp_bytes = 0;
         }
-    }
-    g_model_stage_bytes = 0;
-    if (g_model_upload_stream) {
-        (void)cudaStreamDestroy(g_model_upload_stream);
-        g_model_upload_stream = NULL;
+        for (size_t i = 0; i < 4; i++) {
+            if (st->model_stage_event[i]) {
+                (void)cudaEventDestroy(st->model_stage_event[i]);
+                st->model_stage_event[i] = NULL;
+            }
+            if (st->model_stage_raw[i]) {
+                (void)cudaFreeHost(st->model_stage_raw[i]);
+                st->model_stage_raw[i] = NULL;
+                st->model_stage[i] = NULL;
+            }
+            if (st->model_fallback[i]) {
+                (void)cudaFree(st->model_fallback[i]);
+                st->model_fallback[i] = NULL;
+                st->model_fallback_bytes[i] = 0;
+            }
+        }
+        st->model_stage_bytes = 0;
+        st->model_fallback_next = 0;
+        if (st->model_upload_stream) {
+            (void)cudaStreamDestroy(st->model_upload_stream);
+            st->model_upload_stream = NULL;
+        }
     }
     if (g_model_device_owned && g_model_device_base) {
+        (void)cuda_set_logical_device(g_cuda_root_device);
         (void)cudaFree((void *)g_model_device_base);
     }
     if (g_model_registered && g_model_host_base) {
@@ -1281,7 +1643,6 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_registered_size = 0;
     g_model_registered = 0;
     g_model_device_owned = 0;
-    g_model_range_mapping_supported = 1;
     g_model_hmm_direct = 0;
     g_model_fd = -1;
     if (g_model_direct_fd >= 0) {
@@ -1290,17 +1651,26 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
     g_model_direct_align = 1;
     g_model_file_size = 0;
-    g_model_cache_full = 0;
     if (g_model_prefetch_stream) {
         (void)cudaStreamDestroy(g_model_prefetch_stream);
         g_model_prefetch_stream = NULL;
     }
+    g_cuda_logical_device_count = 1;
+    g_cuda_logical_devices[0] = 0;
+    g_cuda_current_device = 0;
+    g_cuda_root_device = 0;
+    g_cuda_layer_mode = 0;
 }
 
 __global__ static void fill_f32_kernel(float *x, uint64_t n, float v);
 
 extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
+    return ds4_gpu_tensor_alloc_on(g_cuda_root_device, bytes);
+}
+
+extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_on(int logical_device, uint64_t bytes) {
     if (bytes == 0) bytes = 1;
+    if (!cuda_set_logical_device(logical_device)) return NULL;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     if (!cuda_ok(cudaMalloc(&t->ptr, (size_t)bytes), "tensor alloc")) {
@@ -1309,11 +1679,14 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
     }
     t->bytes = bytes;
     t->owner = 1;
+    t->device = logical_device;
+    t->managed = 0;
     return t;
 }
 
 extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     if (bytes == 0) bytes = 1;
+    if (!cuda_set_logical_device(g_cuda_root_device)) return NULL;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     if (!cuda_ok(cudaMallocManaged(&t->ptr, (size_t)bytes), "managed tensor alloc")) {
@@ -1322,6 +1695,8 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     }
     t->bytes = bytes;
     t->owner = 1;
+    t->device = g_cuda_root_device;
+    t->managed = 1;
     return t;
 }
 
@@ -1368,12 +1743,17 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint6
     t->ptr = (char *)base->ptr + offset;
     t->bytes = bytes;
     t->owner = 0;
+    t->device = base->device;
+    t->managed = base->managed;
     return t;
 }
 
 extern "C" void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) {
     if (!tensor) return;
-    if (tensor->owner && tensor->ptr) (void)cudaFree(tensor->ptr);
+    if (tensor->owner && tensor->ptr) {
+        (void)cuda_set_tensor_device(tensor);
+        (void)cudaFree(tensor->ptr);
+    }
     free(tensor);
 }
 
@@ -1383,24 +1763,40 @@ extern "C" uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor) {
 
 extern "C" void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor) {
     if (!tensor) return NULL;
+    (void)cuda_set_tensor_device(tensor);
     (void)cudaDeviceSynchronize();
     return tensor->ptr;
+}
+
+extern "C" int ds4_gpu_device_count(void) {
+    return g_cuda_logical_device_count;
+}
+
+extern "C" int ds4_gpu_root_device(void) {
+    return g_cuda_root_device;
+}
+
+extern "C" int ds4_gpu_set_device(int logical_device) {
+    return cuda_set_logical_device(logical_device);
 }
 
 extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count) {
     if (!tensor || count > tensor->bytes / sizeof(float)) return 0;
     if (count == 0) return 1;
+    if (!cuda_set_tensor_device(tensor)) return 0;
     fill_f32_kernel<<<(count + 255u) / 256u, 256>>>((float *)tensor->ptr, count, value);
     return cuda_ok(cudaGetLastError(), "tensor fill f32 launch");
 }
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (!cuda_set_tensor_device(tensor)) return 0;
     return cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes, cudaMemcpyHostToDevice), "tensor write");
 }
 
 extern "C" int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    if (!cuda_set_tensor_device(tensor)) return 0;
     return cuda_ok(cudaMemcpy(data, (const char *)tensor->ptr + offset, (size_t)bytes, cudaMemcpyDeviceToHost), "tensor read");
 }
 
@@ -1412,32 +1808,84 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
         return 0;
     }
     if (bytes == 0) return 1;
-    return cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
-                              (const char *)src->ptr + src_offset,
-                              (size_t)bytes,
-                              cudaMemcpyDeviceToDevice),
-                   "tensor copy");
+    const int dst_dev = cuda_tensor_device(dst);
+    const int src_dev = cuda_tensor_device(src);
+    if (dst_dev == src_dev) {
+        if (!cuda_set_logical_device(dst_dev)) return 0;
+        return cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
+                                  (const char *)src->ptr + src_offset,
+                                  (size_t)bytes,
+                                  cudaMemcpyDeviceToDevice),
+                       "tensor copy");
+    }
+    if (g_cuda_peer_access[dst_dev][src_dev]) {
+        return cuda_ok(cudaMemcpyPeer((char *)dst->ptr + dst_offset,
+                                      cuda_physical_device(dst_dev),
+                                      (const char *)src->ptr + src_offset,
+                                      cuda_physical_device(src_dev),
+                                      (size_t)bytes),
+                       "tensor peer copy");
+    }
+    void *stage = NULL;
+    cudaError_t err = cudaMallocHost(&stage, (size_t)bytes);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: CUDA host staging allocation failed for tensor copy (%.2f MiB): %s\n",
+                (double)bytes / 1048576.0, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    int ok = cuda_set_logical_device(src_dev) &&
+             cuda_ok(cudaMemcpy(stage,
+                                (const char *)src->ptr + src_offset,
+                                (size_t)bytes,
+                                cudaMemcpyDeviceToHost),
+                     "tensor staged copy read") &&
+             cuda_set_logical_device(dst_dev) &&
+             cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
+                                stage,
+                                (size_t)bytes,
+                                cudaMemcpyHostToDevice),
+                     "tensor staged copy write");
+    (void)cudaFreeHost(stage);
+    return ok;
+}
+
+static int cuda_sync_logical_devices(const char *what) {
+    const int saved = g_cuda_current_device;
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        if (!cuda_set_logical_device(i)) return 0;
+        if (!cuda_ok(cudaDeviceSynchronize(), what)) {
+            (void)cuda_set_logical_device(saved);
+            return 0;
+        }
+    }
+    return cuda_set_logical_device(saved);
 }
 
 extern "C" int ds4_gpu_begin_commands(void) { return 1; }
-extern "C" int ds4_gpu_flush_commands(void) { return cuda_ok(cudaDeviceSynchronize(), "flush"); }
-extern "C" int ds4_gpu_end_commands(void) { return cuda_ok(cudaDeviceSynchronize(), "end commands"); }
-extern "C" int ds4_gpu_synchronize(void) { return cuda_ok(cudaDeviceSynchronize(), "synchronize"); }
+extern "C" int ds4_gpu_flush_commands(void) { return cuda_sync_logical_devices("flush"); }
+extern "C" int ds4_gpu_end_commands(void) { return cuda_sync_logical_devices("end commands"); }
+extern "C" int ds4_gpu_synchronize(void) { return cuda_sync_logical_devices("synchronize"); }
 
 extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
     if (!model_map || model_size == 0) return 0;
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
-    g_q8_f16_disabled_after_oom = 0;
-    g_q8_f16_budget_notice_printed = 0;
     for (const cuda_q8_f32_range &r : g_q8_f32_ranges) {
+        (void)cuda_set_logical_device(r.device);
         (void)cudaFree(r.device_ptr);
     }
     g_q8_f32_ranges.clear();
     g_q8_f32_by_offset.clear();
     g_q8_f32_bytes = 0;
+    for (int i = 0; i < DS4_CUDA_MAX_DEVICES; i++) {
+        g_cuda_devices[i].q8_f16_disabled_after_oom = 0;
+        g_cuda_devices[i].q8_f16_budget_notice_printed = 0;
+        g_cuda_devices[i].q8_f32_bytes = 0;
+    }
     if (g_model_device_owned && g_model_device_base) {
+        (void)cuda_set_logical_device(g_cuda_root_device);
         (void)cudaFree((void *)g_model_device_base);
         g_model_device_owned = 0;
     }
@@ -1448,15 +1896,18 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
     g_model_host_base = model_map;
     g_model_device_base = (const char *)model_map;
     g_model_registered_size = model_size;
-    g_model_range_mapping_supported = 1;
+    for (int i = 0; i < DS4_CUDA_MAX_DEVICES; i++) {
+        g_cuda_devices[i].model_range_mapping_supported = 1;
+        g_cuda_devices[i].model_cache_full = 0;
+    }
     g_model_hmm_direct = 0;
-    g_model_cache_full = 0;
     if (g_model_fd >= 0 && g_model_fd_host_base == NULL) {
         g_model_fd_host_base = model_map;
     }
 
     const char *copy_env = getenv("DS4_CUDA_COPY_MODEL");
-    if (copy_env && copy_env[0]) {
+    if (!g_cuda_layer_mode && copy_env && copy_env[0]) {
+        (void)cuda_set_logical_device(g_cuda_root_device);
         void *dev = NULL;
         const double t0 = clock() / (double)CLOCKS_PER_SEC;
         cudaError_t err = cudaMalloc(&dev, (size_t)model_size);
@@ -1478,6 +1929,10 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
             fprintf(stderr, "ds4: CUDA model allocation skipped: %s\n", cudaGetErrorString(err));
             (void)cudaGetLastError();
         }
+    }
+
+    if (g_cuda_layer_mode) {
+        return 1;
     }
 
     cudaError_t err = cudaHostRegister((void *)model_map, (size_t)model_size,
@@ -1504,6 +1959,7 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
 extern "C" int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes) {
     (void)max_tensor_bytes;
     if (!ds4_gpu_set_model_map(model_map, model_size)) return 0;
+    if (g_cuda_layer_mode) return 1;
     if (getenv("DS4_CUDA_COPY_MODEL_CHUNKED") != NULL &&
         !cuda_model_copy_chunked(model_map, model_size, map_offset, map_size)) {
         (void)cuda_model_prefetch_range(model_map, model_size, map_offset, map_size);
@@ -1550,7 +2006,10 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
 extern "C" int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label) {
     if (!model_map || bytes == 0) return 1;
     if (offset > model_size || bytes > model_size - offset) return 0;
-    if (!cuda_model_range_ptr(model_map, offset, bytes, label ? label : "model_tensor")) return 0;
+    g_cuda_preload_cache_only++;
+    const char *ptr = cuda_model_range_ptr(model_map, offset, bytes, label ? label : "model_tensor");
+    g_cuda_preload_cache_only--;
+    if (!ptr) return 0;
     return cuda_model_range_is_cached(model_map, offset, bytes);
 }
 
@@ -1573,20 +2032,28 @@ extern "C" int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_
 }
 
 extern "C" void ds4_gpu_print_memory_report(const char *label) {
-    size_t free_b = 0, total_b = 0;
-    (void)cudaMemGetInfo(&free_b, &total_b);
-    fprintf(stderr, "ds4: CUDA memory report %s: free %.2f MiB total %.2f MiB\n",
-            label ? label : "", (double)free_b / 1048576.0, (double)total_b / 1048576.0);
+    const int saved = g_cuda_current_device;
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        if (!cuda_set_logical_device(i)) continue;
+        size_t free_b = 0, total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        fprintf(stderr, "ds4: CUDA memory report %s logical=%d physical=%d: free %.2f MiB total %.2f MiB\n",
+                label ? label : "", i, g_cuda_logical_devices[i],
+                (double)free_b / 1048576.0, (double)total_b / 1048576.0);
+    }
+    (void)cuda_set_logical_device(saved);
 }
 
 extern "C" void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
-    if (g_cublas_ready) {
-        const cublasMath_t math_mode =
-            (g_quality_mode || getenv("DS4_CUDA_NO_TF32") != NULL)
-                ? CUBLAS_DEFAULT_MATH
-                : CUBLAS_TF32_TENSOR_OP_MATH;
-        (void)cublasSetMathMode(g_cublas, math_mode);
+    const cublasMath_t math_mode =
+        (g_quality_mode || getenv("DS4_CUDA_NO_TF32") != NULL)
+            ? CUBLAS_DEFAULT_MATH
+            : CUBLAS_TF32_TENSOR_OP_MATH;
+    for (int i = 0; i < g_cuda_logical_device_count; i++) {
+        if (g_cuda_devices[i].cublas_ready) {
+            (void)cublasSetMathMode(g_cuda_devices[i].cublas, math_mode);
+        }
     }
 }
 
@@ -5854,12 +6321,12 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
         out->bytes < n_tok * out_dim * sizeof(float)) return 0;
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "q8_0");
     if (!wptr) return 0;
-    if (g_cublas_ready && n_tok > 1) {
+    if (cuda_cublas_ready() && n_tok > 1) {
         const float *w_f32 = cuda_q8_f32_ptr(model_map, weight_offset, weight_bytes, in_dim, out_dim, label);
         if (w_f32) {
             const float alpha = 1.0f;
             const float beta = 0.0f;
-            cublasStatus_t st = cublasSgemm(g_cublas,
+            cublasStatus_t st = cublasSgemm(cuda_cublas_handle(),
                                             CUBLAS_OP_T,
                                             CUBLAS_OP_N,
                                             (int)out_dim,
@@ -5884,7 +6351,7 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
             if (!cuda_ok(cudaGetLastError(), "q8 f16 activation convert launch")) return 0;
             const float alpha = 1.0f;
             const float beta = 0.0f;
-            cublasStatus_t st = cublasGemmEx(g_cublas,
+            cublasStatus_t st = cublasGemmEx(cuda_cublas_handle(),
                                              CUBLAS_OP_T,
                                              CUBLAS_OP_N,
                                              (int)out_dim,
@@ -6118,7 +6585,7 @@ extern "C" int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out, const void *model_
         !serial_router &&
         n_tok == 1u &&
         getenv("DS4_CUDA_NO_ORDERED_F16_MATMUL") == NULL;
-    if (!serial_f16 && g_cublas_ready && n_tok > 1) {
+    if (!serial_f16 && cuda_cublas_ready() && n_tok > 1) {
         const uint64_t xh_count = n_tok * in_dim;
         __half *xh = (__half *)cuda_tmp_alloc(xh_count * sizeof(__half), "f16 gemm activations");
         if (!xh) return 0;
@@ -6126,7 +6593,7 @@ extern "C" int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out, const void *model_
         if (!cuda_ok(cudaGetLastError(), "f16 activation convert launch")) return 0;
         const float alpha = 1.0f;
         const float beta = 0.0f;
-        cublasStatus_t st = cublasGemmEx(g_cublas,
+        cublasStatus_t st = cublasGemmEx(cuda_cublas_handle(),
                                          CUBLAS_OP_T,
                                          CUBLAS_OP_N,
                                          (int)out_dim,
@@ -6223,10 +6690,10 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f32");
     if (!wptr) return 0;
     const float *w = (const float *)wptr;
-    if (g_cublas_ready && n_tok > 1) {
+    if (cuda_cublas_ready() && n_tok > 1) {
         const float alpha = 1.0f;
         const float beta = 0.0f;
-        cublasStatus_t st = cublasSgemm(g_cublas,
+        cublasStatus_t st = cublasSgemm(cuda_cublas_handle(),
                                         CUBLAS_OP_T,
                                         CUBLAS_OP_N,
                                         (int)out_dim,
@@ -6867,7 +7334,7 @@ extern "C" int ds4_gpu_attention_prefill_raw_heads_tensor(ds4_gpu_tensor *heads,
                                                                    head_dim);
         return cuda_ok(cudaGetLastError(), "attention raw window launch");
     }
-    if (g_cublas_ready && n_tokens > 1 && head_dim == 512 &&
+    if (cuda_cublas_ready() && n_tokens > 1 && head_dim == 512 &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION") == NULL) {
         const uint32_t n_keys = n_tokens;
         const uint64_t score_count = (uint64_t)n_head * n_tokens * n_keys;
@@ -6881,7 +7348,7 @@ extern "C" int ds4_gpu_attention_prefill_raw_heads_tensor(ds4_gpu_tensor *heads,
         float *out_tmp = (float *)((char *)tmp + out_offset);
         const float alpha = rsqrtf((float)head_dim);
         const float beta = 0.0f;
-        cublasStatus_t st = cublasSgemmStridedBatched(g_cublas,
+        cublasStatus_t st = cublasSgemmStridedBatched(cuda_cublas_handle(),
                                                       CUBLAS_OP_T,
                                                       CUBLAS_OP_N,
                                                       (int)n_keys,
@@ -6904,7 +7371,7 @@ extern "C" int ds4_gpu_attention_prefill_raw_heads_tensor(ds4_gpu_tensor *heads,
         attention_prefill_raw_softmax_kernel<<<sgrid, 256>>>(scores, sinks, n_tokens, window, n_keys);
         if (!cuda_ok(cudaGetLastError(), "attention raw softmax launch")) return 0;
         const float one = 1.0f;
-        st = cublasSgemmStridedBatched(g_cublas,
+        st = cublasSgemmStridedBatched(cuda_cublas_handle(),
                                        CUBLAS_OP_N,
                                        CUBLAS_OP_N,
                                        (int)head_dim,
@@ -7242,7 +7709,7 @@ static int attention_prefill_mixed_launch(
                                                                    head_dim);
         return cuda_ok(cudaGetLastError(), "attention mixed window launch");
     }
-    if (g_cublas_ready && n_tokens > 1 && head_dim == 512 &&
+    if (cuda_cublas_ready() && n_tokens > 1 && head_dim == 512 &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION") == NULL) {
         const uint32_t n_keys = n_tokens + n_comp;
         const uint64_t kv_count = (uint64_t)n_keys * head_dim;
@@ -7268,7 +7735,7 @@ static int attention_prefill_mixed_launch(
         if (!cuda_ok(cudaGetLastError(), "attention mixed kv pack launch")) return 0;
         const float alpha = rsqrtf((float)head_dim);
         const float beta = 0.0f;
-        cublasStatus_t st = cublasSgemmStridedBatched(g_cublas,
+        cublasStatus_t st = cublasSgemmStridedBatched(cuda_cublas_handle(),
                                                       CUBLAS_OP_T,
                                                       CUBLAS_OP_N,
                                                       (int)n_keys,
@@ -7300,7 +7767,7 @@ static int attention_prefill_mixed_launch(
                 n_keys);
         if (!cuda_ok(cudaGetLastError(), "attention mixed softmax launch")) return 0;
         const float one = 1.0f;
-        st = cublasSgemmStridedBatched(g_cublas,
+        st = cublasSgemmStridedBatched(cuda_cublas_handle(),
                                        CUBLAS_OP_N,
                                        CUBLAS_OP_N,
                                        (int)head_dim,
@@ -7430,7 +7897,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
         if (endp != out_a_min_env && v > 1 && v < 4096) out_a_cublas_min_tokens = (uint32_t)v;
     }
     if (!g_quality_mode &&
-        g_cublas_ready &&
+        cuda_cublas_ready() &&
         n_tokens >= out_a_cublas_min_tokens &&
         getenv("DS4_CUDA_NO_CUBLAS_ATTENTION_OUTPUT_A") == NULL) {
         out_a_f16 = cuda_q8_f16_ptr(model_map, out_a_offset, out_a_bytes, group_dim, low_dim, "attn_output_a");
@@ -7454,7 +7921,7 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
         if (!cuda_ok(cudaGetLastError(), "attention_output_q8_a pack launch")) return 0;
         const float alpha = 1.0f;
         const float beta = 0.0f;
-        cublasStatus_t st = cublasGemmStridedBatchedEx(g_cublas,
+        cublasStatus_t st = cublasGemmStridedBatchedEx(cuda_cublas_handle(),
                                                        CUBLAS_OP_T,
                                                        CUBLAS_OP_N,
                                                        (int)rank,

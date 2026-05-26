@@ -4198,6 +4198,25 @@ ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     return ds4_gpu_tensor_alloc(bytes);
 }
 
+ds4_gpu_tensor *ds4_gpu_tensor_alloc_on(int logical_device, uint64_t bytes) {
+    if (logical_device != 0) return NULL;
+    return ds4_gpu_tensor_alloc(bytes);
+}
+
+int ds4_gpu_device_count(void) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    return 1;
+}
+
+int ds4_gpu_root_device(void) {
+    return 0;
+}
+
+int ds4_gpu_set_device(int logical_device) {
+    if (logical_device != 0) return 0;
+    return (!g_initialized && !ds4_gpu_init()) ? 0 : 1;
+}
+
 int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t context_bytes) {
     (void)kv_cache_bytes;
     (void)context_bytes;
