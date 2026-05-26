@@ -70,6 +70,7 @@ struct ds4_cuda_mesh {
     int ndev;
     int root;
     ds4_cuda_dev dev[DS4_CUDA_MAX_DEVICES];
+    int peer_access[DS4_CUDA_MAX_DEVICES][DS4_CUDA_MAX_DEVICES];
     void *host_stage;
     uint64_t host_stage_bytes;
 };
@@ -396,6 +397,32 @@ static int cuda_mesh_stage_alloc(uint64_t bytes) {
     g_mesh.host_stage = ptr;
     g_mesh.host_stage_bytes = bytes;
     return 1;
+}
+
+static void cuda_mesh_enable_peer_access(void) {
+    if (getenv("DS4_CUDA_NO_PEER_COPY") != NULL) return;
+    for (int i = 0; i < g_mesh.ndev; i++) {
+        if (!cuda_ok(cudaSetDevice(g_mesh.dev[i].physical_id), "peer access set device")) continue;
+        for (int j = 0; j < g_mesh.ndev; j++) {
+            if (i == j) continue;
+            int can_access = 0;
+            cudaError_t err = cudaDeviceCanAccessPeer(&can_access,
+                                                      g_mesh.dev[i].physical_id,
+                                                      g_mesh.dev[j].physical_id);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            if (!can_access) continue;
+            err = cudaDeviceEnablePeerAccess(g_mesh.dev[j].physical_id, 0);
+            if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled) {
+                g_mesh.peer_access[i][j] = 1;
+                if (err == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+    }
 }
 
 static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
@@ -1616,6 +1643,7 @@ extern "C" int ds4_gpu_init(void) {
         (void)cublasSetMathMode(d->cublas, math_mode);
         d->cublas_ready = 1;
     }
+    cuda_mesh_enable_peer_access();
 
     ds4_cuda_dev *root = &g_mesh.dev[g_mesh.root];
     g_cublas = root->cublas;
@@ -1890,6 +1918,8 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
     if (bytes == 0) return 1;
     const int dst_dev = cuda_tensor_device(dst);
     const int src_dev = cuda_tensor_device(src);
+    const int copy_profile = getenv("DS4_CUDA_COPY_PROFILE") != NULL;
+    const double t0 = copy_profile ? cuda_wall_sec() : 0.0;
     if (dst_dev == src_dev) {
         if (!cuda_mesh_set_device(dst_dev, "tensor copy set device")) return 0;
         return cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
@@ -1898,9 +1928,34 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                                   cudaMemcpyDeviceToDevice),
                        "tensor copy");
     }
+    if (g_mesh.peer_access[dst_dev][src_dev]) {
+        cudaError_t err = cudaMemcpyPeer((char *)dst->ptr + dst_offset,
+                                         cuda_mesh_physical_id(dst_dev),
+                                         (const char *)src->ptr + src_offset,
+                                         cuda_mesh_physical_id(src_dev),
+                                         (size_t)bytes);
+        if (err == cudaSuccess) {
+            if (copy_profile) {
+                const double t1 = cuda_wall_sec();
+                fprintf(stderr,
+                        "ds4: CUDA peer tensor copy logical %d->%d %.2f MiB %.3f ms\n",
+                        src_dev,
+                        dst_dev,
+                        (double)bytes / 1048576.0,
+                        (t1 - t0) * 1000.0);
+            }
+            return 1;
+        }
+        if (copy_profile) {
+            fprintf(stderr,
+                    "ds4: CUDA peer tensor copy logical %d->%d failed: %s; falling back to host staging\n",
+                    src_dev,
+                    dst_dev,
+                    cudaGetErrorString(err));
+        }
+        (void)cudaGetLastError();
+    }
     if (!cuda_mesh_stage_alloc(bytes)) return 0;
-    const int copy_profile = getenv("DS4_CUDA_COPY_PROFILE") != NULL;
-    const double t0 = copy_profile ? cuda_wall_sec() : 0.0;
     if (!cuda_mesh_set_device(src_dev, "tensor copy source device")) return 0;
     if (!cuda_ok(cudaMemcpy(g_mesh.host_stage,
                             (const char *)src->ptr + src_offset,
