@@ -4725,6 +4725,62 @@ __global__ static void router_select_kernel(
     for (int i = 0; i < 6; i++) w[i] = w[i] / sum * 1.5f;
 }
 
+__global__ static void router_select_generic_kernel(
+        int32_t *selected,
+        float *weights,
+        float *probs,
+        const float *bias,
+        const int32_t *hash,
+        const float *logits,
+        const int32_t *tokens,
+        int32_t token_scalar,
+        uint32_t hash_rows,
+        uint32_t n_tokens,
+        uint32_t n_expert,
+        uint32_t n_expert_used,
+        float expert_weight_scale,
+        int has_bias,
+        int hash_mode) {
+    const uint32_t t = blockIdx.x;
+    if (t >= n_tokens || threadIdx.x != 0) return;
+    const float *log = logits + (uint64_t)t * n_expert;
+    float *prob = probs + (uint64_t)t * n_expert;
+    int32_t *sel = selected + (uint64_t)t * n_expert_used;
+    float *w = weights + (uint64_t)t * n_expert_used;
+
+    for (uint32_t i = 0; i < n_expert; i++) prob[i] = sqrtf(softplus_dev(log[i]));
+
+    if (hash_mode) {
+        int32_t tok = tokens ? tokens[t] : token_scalar;
+        if (tok < 0 || (uint32_t)tok >= hash_rows) tok = 0;
+        const int32_t *row = hash + (uint64_t)tok * n_expert_used;
+        for (uint32_t i = 0; i < n_expert_used; i++) sel[i] = row[i];
+    } else {
+        for (uint32_t i = 0; i < n_expert_used; i++) sel[i] = -1;
+        for (uint32_t i = 0; i < n_expert; i++) {
+            const float score = prob[i] + (has_bias ? bias[i] : 0.0f);
+            for (uint32_t j = 0; j < n_expert_used; j++) {
+                if (sel[j] < 0 ||
+                    score > prob[(uint32_t)sel[j]] + (has_bias ? bias[(uint32_t)sel[j]] : 0.0f)) {
+                    for (uint32_t k = n_expert_used - 1u; k > j; k--) sel[k] = sel[k - 1u];
+                    sel[j] = (int32_t)i;
+                    break;
+                }
+            }
+        }
+    }
+
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n_expert_used; i++) {
+        const int32_t e = sel[i];
+        const float v = (e >= 0 && (uint32_t)e < n_expert) ? prob[(uint32_t)e] : 0.0f;
+        w[i] = v;
+        sum += v;
+    }
+    sum = fmaxf(sum, 6.103515625e-5f);
+    for (uint32_t i = 0; i < n_expert_used; i++) w[i] = w[i] / sum * expert_weight_scale;
+}
+
 __global__ static void router_select_parallel_kernel(
         int32_t *selected,
         float *weights,
@@ -8115,24 +8171,48 @@ extern "C" int ds4_gpu_directional_steering_project_tensor(
 }
 extern "C" int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, ds4_gpu_tensor *probs, const void *model_map, uint64_t model_size, uint64_t bias_offset, uint64_t hash_offset, uint32_t hash_rows, uint32_t token, uint32_t n_expert, uint32_t n_expert_used, float expert_weight_scale, uint32_t n_expert_groups, uint32_t n_group_used, bool has_bias, bool hash_mode, const ds4_gpu_tensor *logits) {
     if (!selected || !weights || !probs || !logits || !model_map || n_expert_groups > 1u || n_group_used > 0u) return 0;
-    if (n_expert != 256u || n_expert_used != 6u || fabsf(expert_weight_scale - 1.5f) > 1.0e-6f) return 0;
+    if (n_expert == 0 || n_expert_used == 0 || n_expert_used > 16u) return 0;
+    if (logits->bytes < (uint64_t)n_expert * sizeof(float) ||
+        probs->bytes < (uint64_t)n_expert * sizeof(float) ||
+        selected->bytes < (uint64_t)n_expert_used * sizeof(int32_t) ||
+        weights->bytes < (uint64_t)n_expert_used * sizeof(float)) {
+        return 0;
+    }
     int32_t tok = (int32_t)token;
     int ok = 1;
     const float *bias = NULL;
     const int32_t *hash = NULL;
     if (ok && has_bias && !hash_mode) {
-        if (bias_offset > model_size || model_size - bias_offset < 256u * sizeof(float)) ok = 0;
-        else bias = (const float *)cuda_model_range_ptr(model_map, bias_offset, 256u * sizeof(float), "router_bias");
+        if (bias_offset > model_size || model_size - bias_offset < (uint64_t)n_expert * sizeof(float)) ok = 0;
+        else bias = (const float *)cuda_model_range_ptr(model_map, bias_offset, (uint64_t)n_expert * sizeof(float), "router_bias");
         if (!bias) ok = 0;
     }
     if (ok && hash_mode) {
-        const uint64_t hash_bytes = (uint64_t)hash_rows * 6u * sizeof(int32_t);
+        const uint64_t hash_bytes = (uint64_t)hash_rows * n_expert_used * sizeof(int32_t);
         if (hash_offset > model_size || hash_bytes > model_size - hash_offset) ok = 0;
         else hash = (const int32_t *)cuda_model_range_ptr(model_map, hash_offset, hash_bytes, "router_hash");
         if (!hash) ok = 0;
     }
     if (ok) {
-        if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
+        const int flash_router = n_expert == 256u && n_expert_used == 6u &&
+                                 fabsf(expert_weight_scale - 1.5f) <= 1.0e-6f;
+        if (!flash_router) {
+            router_select_generic_kernel<<<1, 1>>>((int32_t *)selected->ptr,
+                                                   (float *)weights->ptr,
+                                                   (float *)probs->ptr,
+                                                   bias,
+                                                   hash,
+                                                   (const float *)logits->ptr,
+                                                   NULL,
+                                                   tok,
+                                                   hash_rows,
+                                                   1,
+                                                   n_expert,
+                                                   n_expert_used,
+                                                   expert_weight_scale,
+                                                   has_bias && !hash_mode,
+                                                   hash_mode);
+        } else if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
             getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
             dim3 block(32, 4, 1);
             router_select_warp_topk_kernel<<<1, block>>>((int32_t *)selected->ptr, (float *)weights->ptr, (float *)probs->ptr,
@@ -8152,29 +8232,47 @@ extern "C" int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
     return ok;
 }
 extern "C" int ds4_gpu_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights, ds4_gpu_tensor *probs, const void *model_map, uint64_t model_size, uint64_t bias_offset, uint64_t hash_offset, uint32_t hash_rows, uint32_t n_expert_groups, uint32_t n_group_used, bool has_bias, bool hash_mode, const ds4_gpu_tensor *logits, const ds4_gpu_tensor *tokens, uint32_t n_expert, uint32_t n_expert_used, float expert_weight_scale, uint32_t n_tokens) {
-    if (n_expert != 256u || n_expert_used != 6u || fabsf(expert_weight_scale - 1.5f) > 1.0e-6f) return 0;
+    if (n_expert == 0 || n_expert_used == 0 || n_expert_used > 16u) return 0;
     if (!selected || !weights || !probs || !logits || !tokens || !model_map || n_tokens == 0 ||
         n_expert_groups > 1u || n_group_used > 0u ||
-        logits->bytes < (uint64_t)n_tokens * 256u * sizeof(float) ||
-        probs->bytes < (uint64_t)n_tokens * 256u * sizeof(float) ||
-        selected->bytes < (uint64_t)n_tokens * 6u * sizeof(int32_t) ||
-        weights->bytes < (uint64_t)n_tokens * 6u * sizeof(float)) {
+        logits->bytes < (uint64_t)n_tokens * n_expert * sizeof(float) ||
+        probs->bytes < (uint64_t)n_tokens * n_expert * sizeof(float) ||
+        selected->bytes < (uint64_t)n_tokens * n_expert_used * sizeof(int32_t) ||
+        weights->bytes < (uint64_t)n_tokens * n_expert_used * sizeof(float)) {
         return 0;
     }
     const float *bias = NULL;
     const int32_t *hash = NULL;
     if (has_bias && !hash_mode) {
-        if (bias_offset > model_size || model_size - bias_offset < 256u * sizeof(float)) return 0;
-        bias = (const float *)cuda_model_range_ptr(model_map, bias_offset, 256u * sizeof(float), "router_bias");
+        if (bias_offset > model_size || model_size - bias_offset < (uint64_t)n_expert * sizeof(float)) return 0;
+        bias = (const float *)cuda_model_range_ptr(model_map, bias_offset, (uint64_t)n_expert * sizeof(float), "router_bias");
         if (!bias) return 0;
     }
     if (hash_mode) {
-        const uint64_t hash_bytes = (uint64_t)hash_rows * 6u * sizeof(int32_t);
+        const uint64_t hash_bytes = (uint64_t)hash_rows * n_expert_used * sizeof(int32_t);
         if (hash_offset > model_size || hash_bytes > model_size - hash_offset) return 0;
         hash = (const int32_t *)cuda_model_range_ptr(model_map, hash_offset, hash_bytes, "router_hash");
         if (!hash) return 0;
     }
-    if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
+    const int flash_router = n_expert == 256u && n_expert_used == 6u &&
+                             fabsf(expert_weight_scale - 1.5f) <= 1.0e-6f;
+    if (!flash_router) {
+        router_select_generic_kernel<<<n_tokens, 1>>>((int32_t *)selected->ptr,
+                                                      (float *)weights->ptr,
+                                                      (float *)probs->ptr,
+                                                      bias,
+                                                      hash,
+                                                      (const float *)logits->ptr,
+                                                      (const int32_t *)tokens->ptr,
+                                                      0,
+                                                      hash_rows,
+                                                      n_tokens,
+                                                      n_expert,
+                                                      n_expert_used,
+                                                      expert_weight_scale,
+                                                      has_bias && !hash_mode,
+                                                      hash_mode);
+    } else if (getenv("DS4_CUDA_NO_WARP_ROUTER_SELECT") == NULL &&
         getenv("DS4_CUDA_NO_PARALLEL_ROUTER_SELECT") == NULL) {
         dim3 block(32, 4, 1);
         router_select_warp_topk_kernel<<<(n_tokens + 3u) / 4u, block>>>((int32_t *)selected->ptr,
@@ -10429,7 +10527,7 @@ static int routed_moe_launch(
             if (prof_ev[0]) (void)cudaEventRecord(prof_ev[0], 0);
         }
         const uint32_t pair_count = n_tokens * n_expert;
-        const uint32_t use_sorted_pairs = n_tokens > 1u;
+        const uint32_t use_sorted_pairs = n_tokens > 1u && n_total_expert == 256u;
         const uint32_t use_expert_tiles = use_sorted_pairs && getenv("DS4_CUDA_MOE_NO_EXPERT_TILES") == NULL;
         const uint32_t expert_tile_m = getenv("DS4_CUDA_MOE_TILE4") ? 4u : 8u;
         const uint32_t write_gate_up = getenv("DS4_CUDA_MOE_WRITE_GATE_UP") != NULL;
