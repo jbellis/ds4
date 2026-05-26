@@ -18,6 +18,16 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(O_DIRECT)
+#define DS4_CUDA_HAS_DIRECT_IO 1
+#define DS4_CUDA_O_DIRECT O_DIRECT
+#elif defined(__linux__) && defined(__O_DIRECT)
+#define DS4_CUDA_HAS_DIRECT_IO 1
+#define DS4_CUDA_O_DIRECT __O_DIRECT
+#else
+#define DS4_CUDA_HAS_DIRECT_IO 0
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -891,7 +901,7 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload) {
     *payload = (const char *)stage;
-#if defined(__linux__) && defined(O_DIRECT)
+#if defined(__linux__) && DS4_CUDA_HAS_DIRECT_IO
     if (g_model_direct_fd >= 0 && g_model_direct_align > 1 && g_model_file_size != 0) {
         const uint64_t aligned_off = cuda_round_down(offset, g_model_direct_align);
         const uint64_t delta = offset - aligned_off;
@@ -1516,11 +1526,11 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
             g_model_file_size = (uint64_t)st.st_size;
             if (st.st_blksize > 1) g_model_direct_align = (uint64_t)st.st_blksize;
         }
-#if defined(__linux__) && defined(O_DIRECT)
+#if defined(__linux__) && DS4_CUDA_HAS_DIRECT_IO
         if (getenv("DS4_CUDA_NO_DIRECT_IO") == NULL) {
             char proc_path[64];
             snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
-            int direct_fd = open(proc_path, O_RDONLY | O_DIRECT);
+            int direct_fd = open(proc_path, O_RDONLY | DS4_CUDA_O_DIRECT);
             if (direct_fd >= 0) {
                 g_model_direct_fd = direct_fd;
                 if (g_model_direct_align < 512) g_model_direct_align = 512;
