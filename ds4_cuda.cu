@@ -712,6 +712,12 @@ static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_
     if (g_q8_f16_disabled_after_oom) return 0;
     if (getenv("DS4_CUDA_NO_Q8_F16_CACHE") != NULL) return 0;
     const char *plan = getenv("DS4_CUDA_PLAN");
+    if ((!plan || !plan[0] || strcmp(plan, "single") == 0) &&
+        getenv("DS4_CUDA_WEIGHT_CACHE") == NULL &&
+        getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL &&
+        getenv("DS4_CUDA_SINGLE_ALLOW_Q8_F16_CACHE") == NULL) {
+        return 0;
+    }
     if (plan && strcmp(plan, "layer") == 0 && g_mesh.ndev > 1 &&
         getenv("DS4_CUDA_LAYER_ALLOW_Q8_F16_CACHE") == NULL) {
         return 0;
@@ -1216,6 +1222,11 @@ static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
     uint64_t mb = 1792;
     const char *plan = getenv("DS4_CUDA_PLAN");
     if (plan && strcmp(plan, "layer") == 0) mb = 256;
+    if ((!plan || !plan[0] || strcmp(plan, "single") == 0) &&
+        getenv("DS4_CUDA_WEIGHT_CACHE") == NULL &&
+        getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL) {
+        mb = 256;
+    }
     const char *env = getenv("DS4_CUDA_WEIGHT_ARENA_CHUNK_MB");
     if (env && env[0]) {
         char *end = NULL;
@@ -1290,7 +1301,7 @@ static const char *cuda_model_range_ptr_from_fd(
                     (double)bytes / 1048576.0,
                     (double)limit / 1073741824.0);
         }
-        return cuda_model_ptr(model_map, offset);
+        return NULL;
     }
 
     const int transient = cuda_model_range_transient_label(what);
@@ -10520,6 +10531,13 @@ static int cuda_layer_plan_enabled(void) {
     return plan && strcmp(plan, "layer") == 0 && g_mesh.ndev > 1;
 }
 
+static int cuda_single_stream_weights_enabled(void) {
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    return (!plan || !plan[0] || strcmp(plan, "single") == 0) &&
+           getenv("DS4_CUDA_WEIGHT_CACHE") == NULL &&
+           getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL;
+}
+
 static int cuda_sparse_moe_ensure_char_buffer(
         char **ptr,
         uint64_t *cap,
@@ -10792,7 +10810,11 @@ static int cuda_sparse_moe_prepare(
         !model_map || n_expert == 0 || n_total_expert == 0 || n_tokens == 0) {
         return 0;
     }
-    if (!cuda_layer_plan_enabled() && getenv("DS4_CUDA_MOE_SPARSE") == NULL) return 0;
+    if (!cuda_layer_plan_enabled() &&
+        !cuda_single_stream_weights_enabled() &&
+        getenv("DS4_CUDA_MOE_SPARSE") == NULL) {
+        return 0;
+    }
     if (getenv("DS4_CUDA_MOE_NO_SPARSE") != NULL) return 0;
     if (n_tokens == 1u && getenv("DS4_CUDA_MOE_NO_SPARSE_DECODE") != NULL) return 0;
     if (n_tokens > 1u) {

@@ -450,29 +450,67 @@ locally drifted branch.
 Pre-PR TODOs still open, excluding long-context equivalence:
 
 1. Single-GPU CUDA regression.
-   Run the short official-vector subset on one CUDA device to verify the cuBLAS
-   stream-ordering fix did not regress the normal single-GPU path.
+   Still open. The original short official-vector command is not currently a
+   valid passing gate for the 81 GiB q2 model on this machine. It fails on both
+   physical GPU `0` (3090 Ti, 24 GiB) and physical GPU `2` (Blackwell, 48 GiB)
+   before any numerical comparison because the single-GPU model cache/paging
+   path exhausts device memory and then fails later model-range copies. The
+   fd-cache budget-exhausted fallback was corrected so it no longer returns a raw
+   host mmap pointer as a device pointer, but single-GPU execution still needs a
+   real bounded paging/LRU policy or a smaller model to become a passing gate.
 
    ```sh
    CUDA_DEVICE_ORDER=PCI_BUS_ID \
-   DS4_CUDA_DEVICES=0 \
+   DS4_CUDA_DEVICES=2 \
    DS4_CUDA_PLAN=single \
    DS4_TEST_MODEL=.ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
    DS4_TEST_VECTOR_FILE=/tmp/ds4-short-3-official.vec \
    ./ds4_test --logprob-vectors
    ```
 
+   Latest observed failure on physical `2`: startup cache prepared about
+   `35.45 GiB`, then `ds4_session_sync()` failed after `CUDA model range upload
+   sync failed for f16: an illegal memory access was encountered`. After the
+   raw-host-pointer fallback fix, constrained one-GPU variants instead fail
+   cleanly with `CUDA model range copy failed ... invalid argument` or OOM once
+   required weights fall outside the resident cache.
+
+   Pinned experimental work, not yet a completed gate:
+
+   - Default/single CUDA was changed locally to skip startup model preload when
+     `DS4_CUDA_WEIGHT_CACHE` and `DS4_CUDA_WEIGHT_PRELOAD` are unset.
+   - That local experiment uses smaller 256 MiB arenas, disables the optional
+     q8->f16 expansion cache for single-GPU streaming unless
+     `DS4_CUDA_SINGLE_ALLOW_Q8_F16_CACHE=1` is set, releases resident weight
+     ranges after each prefill/decode layer, and enables sparse MoE for
+     single-GPU streaming.
+   - The first rerun still failed before sparse MoE was enabled:
+     `CUDA model range copy failed for q8_0 at 0.00/8.50 MiB: invalid
+     argument`.
+   - After enabling sparse MoE, the rerun got past the previous immediate
+     failure point and began streaming/releasing per layer with resident cache
+     sizes returning to roughly `0.00-0.14 GiB` between decode steps, but it was
+     interrupted before completion. Treat this as promising but unverified.
+   - No ds4 process was left running after the interruption.
+
 2. Standard local test suite.
-   `make test CUDA_ARCH=sm_86` was attempted outside the sandbox. It still fails
-   on this machine when run as the default single-GPU CUDA suite because the
-   Flash model does not fit on the Blackwell after startup caching and large
-   test contexts. The two-GPU layer checks below passed; the default test target
-   needs either a CPU/small-model mode or a CUDA test config that opts into layer
-   placement before this can be treated as a clean local gate.
+   Still open. `make test` was run outside the sandbox. `ds4-eval
+   --self-test-extractors` passed, but the default `./ds4_test` run uses the
+   same single-GPU CUDA path and fails before model-level assertions can be
+   meaningful. The default test target needs either a CPU/small-model mode, a
+   CUDA test config that opts into explicit two-GPU layer placement, or a fixed
+   single-GPU bounded paging path before this can be treated as a clean local
+   gate.
 
    ```sh
    make test
    ```
+
+   Latest observed default failure: `long-context`, `tool-call-quality`,
+   `logprob-vectors`, `metal-short-prefill`, and `metal-tensor-equivalence`
+   failed with repeated `CUDA model range copy failed for attn_out_b ... invalid
+   argument`; `metal-kernels` and `server` passed during that full run. The run
+   ended with `ds4 tests: 84 failure(s)`.
 
 Original third TODO now closed:
 
@@ -498,6 +536,9 @@ Completed checks:
   ```
 
   Result: `logprob-vectors: OK`, `ds4 tests: ok`.
+
+  Re-run after the single-GPU cache fallback change: `logprob-vectors: OK`,
+  `ds4 tests: ok`.
 
 - Two-GPU long-context CUDA smoke:
 

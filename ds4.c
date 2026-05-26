@@ -1701,10 +1701,11 @@ static bool accelerator_cache_model_tensors(ds4_backend backend, const ds4_model
         return true;
     }
     const char *cuda_plan = getenv("DS4_CUDA_PLAN");
-    if (cuda_plan && strcmp(cuda_plan, "layer") == 0 &&
+    if (((cuda_plan && strcmp(cuda_plan, "layer") == 0) ||
+         (!cuda_plan || !cuda_plan[0] || strcmp(cuda_plan, "single") == 0)) &&
         getenv("DS4_CUDA_WEIGHT_PRELOAD") == NULL &&
         getenv("DS4_CUDA_WEIGHT_CACHE") == NULL) {
-        fprintf(stderr, "ds4: CUDA layer placement skipping root startup model cache\n");
+        fprintf(stderr, "ds4: CUDA streaming weights; skipping startup model cache\n");
         return true;
     }
 
@@ -9363,6 +9364,16 @@ static bool metal_graph_layer_placement_enabled(void) {
     return ds4_gpu_layer_owner(0) != ds4_gpu_layer_owner((uint32_t)DS4_N_LAYER - 1u);
 }
 
+static bool metal_graph_cuda_single_stream_weights(void) {
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    if (plan && plan[0] && strcmp(plan, "single") != 0) return false;
+    if (getenv("DS4_CUDA_WEIGHT_CACHE") != NULL ||
+        getenv("DS4_CUDA_WEIGHT_PRELOAD") != NULL) {
+        return false;
+    }
+    return true;
+}
+
 static bool metal_graph_layer_stream_decode_weights(void) {
     return getenv("DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS") != NULL ||
            getenv("DS4_CUDA_LAYER_STREAM_WEIGHTS") != NULL;
@@ -9373,6 +9384,9 @@ static bool metal_graph_layer_stream_prefill_weights(void) {
 }
 
 static bool metal_graph_release_prefill_weight_cache(void) {
+    if (metal_graph_cuda_single_stream_weights()) {
+        return ds4_gpu_release_weight_cache() != 0;
+    }
     if (getenv("DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS") != NULL ||
         getenv("DS4_CUDA_LAYER_STREAM_WEIGHTS") != NULL) {
         return ds4_gpu_release_weight_cache() != 0;
@@ -11777,7 +11791,10 @@ static bool metal_graph_encode_token_raw_swa(
         g->cur_hc = g->after_ffn_hc;
         g->after_ffn_hc = tmp;
         const bool layer_placement = metal_graph_layer_placement_enabled();
-        if (ok && layer_placement && metal_graph_layer_stream_decode_weights()) {
+        const bool stream_decode_weights =
+            metal_graph_cuda_single_stream_weights() ||
+            (layer_placement && metal_graph_layer_stream_decode_weights());
+        if (ok && stream_decode_weights) {
             ok = ds4_gpu_flush_commands() != 0 &&
                  ds4_gpu_release_weight_cache() != 0;
         }
@@ -14407,7 +14424,8 @@ static bool metal_graph_prefill_layer_major(
             if (ok) ok = ds4_gpu_end_commands() != 0;
             const double t_ffn_done = now_sec();
             if (ok && imatrix) ok = imatrix_collect_layer_batch(imatrix, g, il, (uint32_t)n_tokens);
-            if (ok && layer_placement && metal_graph_layer_stream_prefill_weights()) {
+            if (ok && (metal_graph_cuda_single_stream_weights() ||
+                       (layer_placement && metal_graph_layer_stream_prefill_weights()))) {
                 ok = metal_graph_release_prefill_weight_cache();
             }
             layer_elapsed = (t_attn_done - t_attn0) + (t_ffn_done - t_ffn0);
@@ -14435,7 +14453,8 @@ static bool metal_graph_prefill_layer_major(
             if (ok) ok = ds4_gpu_end_commands() != 0;
             const double t_done = (profile || throttle) ? now_sec() : 0.0;
             if (ok && imatrix) ok = imatrix_collect_layer_batch(imatrix, g, il, (uint32_t)n_tokens);
-            if (ok && layer_placement && metal_graph_layer_stream_prefill_weights()) {
+            if (ok && (metal_graph_cuda_single_stream_weights() ||
+                       (layer_placement && metal_graph_layer_stream_prefill_weights()))) {
                 ok = metal_graph_release_prefill_weight_cache();
             }
             layer_elapsed = t_done - t_chunk0;
