@@ -10754,7 +10754,9 @@ static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
         uint64_t up_offset,
         uint64_t down_offset,
         uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+        uint64_t down_expert_bytes,
+        int *loaded) {
+    if (loaded) *loaded = 0;
     const int device = cuda_mesh_current_logical_device();
     const uint64_t key = cuda_sparse_moe_cache_key(device, model_map, gate_offset);
     auto found = g_sparse_moe_cache_by_key.find(key);
@@ -10822,6 +10824,7 @@ static const cuda_sparse_moe_cache_entry *cuda_sparse_moe_cache_get_or_load(
     g_sparse_moe_cache.push_back(e);
     g_sparse_moe_cache_by_key[key] = g_sparse_moe_cache.size() - 1u;
     g_sparse_moe_cache_bytes[device] += entry_bytes;
+    if (loaded) *loaded = 1;
     return &g_sparse_moe_cache.back();
 }
 
@@ -10894,6 +10897,8 @@ static int cuda_sparse_moe_prepare(
     const int logical = cuda_mesh_current_logical_device();
     if (!cuda_mesh_valid_device(logical)) return 0;
     ds4_cuda_dev *d = &g_mesh.dev[logical];
+    const int prep_profile = getenv("DS4_CUDA_MOE_PREP_PROFILE") != NULL;
+    const double prep_t0 = prep_profile ? cuda_wall_sec() : 0.0;
 
     std::vector<int32_t> host_selected((size_t)pair_count);
     std::vector<int32_t> packed_host_selected((size_t)pair_count);
@@ -10910,6 +10915,7 @@ static int cuda_sparse_moe_prepare(
         (void)cudaGetLastError();
         return 0;
     }
+    const double prep_t_read = prep_profile ? cuda_wall_sec() : 0.0;
 
     for (uint64_t i = 0; i < pair_count; i++) {
         int32_t expert_i = host_selected[(size_t)i];
@@ -10933,6 +10939,7 @@ static int cuda_sparse_moe_prepare(
         down_expert_bytes > UINT64_MAX / n_packed) {
         return 0;
     }
+    const double prep_t_pack = prep_profile ? cuda_wall_sec() : 0.0;
     const uint64_t gate_bytes = (uint64_t)n_packed * gate_expert_bytes;
     const uint64_t down_bytes = (uint64_t)n_packed * down_expert_bytes;
     if (!cuda_sparse_moe_ensure_char_buffer(&d->sparse_moe_gate,
@@ -10953,12 +10960,21 @@ static int cuda_sparse_moe_prepare(
                                            "sparse moe selected")) {
         return 0;
     }
+    const double prep_t_alloc = prep_profile ? cuda_wall_sec() : 0.0;
 
+    uint32_t cache_hits = 0;
+    uint32_t cache_loads = 0;
+    uint32_t uncached_uploads = 0;
+    double cache_hit_sec = 0.0;
+    double cache_load_sec = 0.0;
+    double uncached_upload_sec = 0.0;
     for (uint32_t i = 0; i < n_packed; i++) {
         const uint64_t expert = packed_experts[i];
         const uint64_t expert_gate_offset = gate_offset + expert * gate_expert_bytes;
         const uint64_t expert_up_offset = up_offset + expert * gate_expert_bytes;
         const uint64_t expert_down_offset = down_offset + expert * down_expert_bytes;
+        int cache_loaded = 0;
+        const double expert_t0 = prep_profile ? cuda_wall_sec() : 0.0;
         const cuda_sparse_moe_cache_entry *cached =
             cuda_sparse_moe_cache_get_or_load(model_map,
                                               model_size,
@@ -10966,7 +10982,8 @@ static int cuda_sparse_moe_prepare(
                                               expert_up_offset,
                                               expert_down_offset,
                                               gate_expert_bytes,
-                                              down_expert_bytes);
+                                              down_expert_bytes,
+                                              &cache_loaded);
         if (cached) {
             cudaError_t err = cudaMemcpy(d->sparse_moe_gate + (uint64_t)i * gate_expert_bytes,
                                          cached->gate_ptr,
@@ -10990,6 +11007,16 @@ static int cuda_sparse_moe_prepare(
                 (void)cudaGetLastError();
                 return 0;
             }
+            if (prep_profile) {
+                const double expert_t1 = cuda_wall_sec();
+                if (cache_loaded) {
+                    cache_loads++;
+                    cache_load_sec += expert_t1 - expert_t0;
+                } else {
+                    cache_hits++;
+                    cache_hit_sec += expert_t1 - expert_t0;
+                }
+            }
         } else {
             if (!cuda_sparse_moe_upload_model_slice(d->sparse_moe_gate + (uint64_t)i * gate_expert_bytes,
                                                     model_map,
@@ -11011,8 +11038,13 @@ static int cuda_sparse_moe_prepare(
                                                     "sparse moe down")) {
                 return 0;
             }
+            if (prep_profile) {
+                uncached_uploads++;
+                uncached_upload_sec += cuda_wall_sec() - expert_t0;
+            }
         }
     }
+    const double prep_t_weights = prep_profile ? cuda_wall_sec() : 0.0;
 
     err = cudaMemcpy(d->sparse_moe_selected,
                      packed_host_selected.data(),
@@ -11024,6 +11056,7 @@ static int cuda_sparse_moe_prepare(
         (void)cudaGetLastError();
         return 0;
     }
+    const double prep_t_upload = prep_profile ? cuda_wall_sec() : 0.0;
 
     *gate_w = d->sparse_moe_gate;
     *up_w = d->sparse_moe_up;
@@ -11034,6 +11067,30 @@ static int cuda_sparse_moe_prepare(
     packed_selected->device = logical;
     packed_selected->is_view = 1;
     packed_selected->owner = 0;
+    if (prep_profile) {
+        fprintf(stderr,
+                "ds4: CUDA sparse MoE prepare dev=%d tokens=%u pairs=%llu packed=%u/%u "
+                "read=%.3fms pack=%.3fms alloc=%.3fms weights=%.3fms "
+                "selected_upload=%.3fms total=%.3fms cache_hit=%u %.3fms "
+                "cache_load=%u %.3fms uncached=%u %.3fms\n",
+                logical,
+                n_tokens,
+                (unsigned long long)pair_count,
+                n_packed,
+                n_total_expert,
+                (prep_t_read - prep_t0) * 1000.0,
+                (prep_t_pack - prep_t_read) * 1000.0,
+                (prep_t_alloc - prep_t_pack) * 1000.0,
+                (prep_t_weights - prep_t_alloc) * 1000.0,
+                (prep_t_upload - prep_t_weights) * 1000.0,
+                (prep_t_upload - prep_t0) * 1000.0,
+                cache_hits,
+                cache_hit_sec * 1000.0,
+                cache_loads,
+                cache_load_sec * 1000.0,
+                uncached_uploads,
+                uncached_upload_sec * 1000.0);
+    }
     return 1;
 }
 
