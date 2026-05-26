@@ -1676,13 +1676,18 @@ static bool accelerator_cache_model_tensor_spans(const ds4_model *m, uint64_t *c
                         "ds4: accelerator failed to cache model tensor span %" PRIu64
                         " at offset %" PRIu64 "\n",
                         merged, off);
-                free(spans);
-                return false;
+                if (getenv("DS4_CUDA_STRICT_WEIGHT_CACHE") != NULL ||
+                    getenv("DS4_CUDA_WEIGHT_PRELOAD") != NULL) {
+                    free(spans);
+                    return false;
+                }
+                break;
             }
             cached += chunk_end - off;
             merged++;
             off = chunk_end;
         }
+        if (off < end) break;
     }
     free(spans);
     if (cached_out) *cached_out = cached;
@@ -9187,6 +9192,26 @@ static bool metal_graph_move_tensor_to_device(
     return false;
 }
 
+static bool metal_graph_place_scratch_tensor_on_device(
+        ds4_gpu_graph   *g,
+        ds4_gpu_tensor **t,
+        int              logical_device,
+        const char      *name) {
+    (void)g;
+    if (!t || !*t) return true;
+    if (ds4_gpu_tensor_device(*t) == logical_device) return true;
+    const uint64_t bytes = ds4_gpu_tensor_bytes(*t);
+    ds4_gpu_tensor *placed = ds4_gpu_tensor_alloc_on(logical_device, bytes);
+    if (!placed) {
+        fprintf(stderr, "ds4: failed to place graph scratch tensor %s on logical device %d\n",
+                name ? name : "unknown", logical_device);
+        return false;
+    }
+    ds4_gpu_tensor_free(*t);
+    *t = placed;
+    return true;
+}
+
 static bool metal_graph_rebuild_hc_split_views(ds4_gpu_graph *g) {
     ds4_gpu_tensor_free(g->hc_pre);
     ds4_gpu_tensor_free(g->hc_post);
@@ -9206,17 +9231,22 @@ static bool metal_graph_rebuild_hc_split_views(ds4_gpu_graph *g) {
         if (!metal_graph_move_tensor_to_device(&(g)->field, (device), #field)) return false; \
     } while (0)
 
+#define DS4_PLACE_GRAPH_SCRATCH(g, device, field) \
+    do { \
+        if (!metal_graph_place_scratch_tensor_on_device((g), &(g)->field, (device), #field)) return false; \
+    } while (0)
+
 static bool metal_graph_move_common_layer_scratch_to_device(
         ds4_gpu_graph *g,
         int            logical_device) {
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_kv_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_sc_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, attn_comp_stage);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_q);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_weights);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, indexer_scores);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_mask);
-    DS4_MOVE_GRAPH_TENSOR(g, logical_device, comp_selected);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, comp_kv_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, comp_sc_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, attn_comp_stage);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, indexer_q);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, indexer_weights);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, indexer_scores);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, comp_mask);
+    DS4_PLACE_GRAPH_SCRATCH(g, logical_device, comp_selected);
     DS4_MOVE_GRAPH_TENSOR(g, logical_device, directional_steering_dirs);
     return ds4_gpu_set_current_device(logical_device) != 0;
 }
@@ -9227,44 +9257,44 @@ static bool metal_graph_prepare_decode_layer_device(
     const int device = ds4_gpu_layer_owner(il);
     if (!metal_graph_move_common_layer_scratch_to_device(g, device)) return false;
     DS4_MOVE_GRAPH_TENSOR(g, device, cur_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, flat_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, hc_mix);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, flat_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, hc_mix);
     if (ds4_gpu_tensor_device(g->hc_split) != device) {
-        if (!metal_graph_move_tensor_to_device(&g->hc_split, device, "hc_split") ||
+        if (!metal_graph_place_scratch_tensor_on_device(g, &g->hc_split, device, "hc_split") ||
             !metal_graph_rebuild_hc_split_views(g)) {
             return false;
         }
     }
-    DS4_MOVE_GRAPH_TENSOR(g, device, attn_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, device, attn_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, qr);
-    DS4_MOVE_GRAPH_TENSOR(g, device, qr_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, q);
-    DS4_MOVE_GRAPH_TENSOR(g, device, kv_raw);
-    DS4_MOVE_GRAPH_TENSOR(g, device, kv);
-    DS4_MOVE_GRAPH_TENSOR(g, device, heads);
-    DS4_MOVE_GRAPH_TENSOR(g, device, attn_low);
-    DS4_MOVE_GRAPH_TENSOR(g, device, attn_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, after_attn_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, shared_gate);
-    DS4_MOVE_GRAPH_TENSOR(g, device, shared_up);
-    DS4_MOVE_GRAPH_TENSOR(g, device, shared_mid);
-    DS4_MOVE_GRAPH_TENSOR(g, device, shared_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, router_logits);
-    DS4_MOVE_GRAPH_TENSOR(g, device, router_probs);
-    DS4_MOVE_GRAPH_TENSOR(g, device, router_selected);
-    DS4_MOVE_GRAPH_TENSOR(g, device, router_weights);
-    DS4_MOVE_GRAPH_TENSOR(g, device, routed_gate);
-    DS4_MOVE_GRAPH_TENSOR(g, device, routed_up);
-    DS4_MOVE_GRAPH_TENSOR(g, device, routed_mid);
-    DS4_MOVE_GRAPH_TENSOR(g, device, routed_down);
-    DS4_MOVE_GRAPH_TENSOR(g, device, routed_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, ffn_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, after_ffn_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_group_tmp);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_low_tmp);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, attn_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, attn_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, qr);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, qr_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, q);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, kv_raw);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, kv);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, heads);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, attn_low);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, attn_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, after_attn_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, ffn_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, ffn_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, shared_gate);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, shared_up);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, shared_mid);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, shared_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, router_logits);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, router_probs);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, router_selected);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, router_weights);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, routed_gate);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, routed_up);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, routed_mid);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, routed_down);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, routed_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, ffn_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, after_ffn_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_group_tmp);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_low_tmp);
     return ds4_gpu_set_current_device(device) != 0;
 }
 
@@ -9289,43 +9319,43 @@ static bool metal_graph_prepare_prefill_layer_device(
     if (!metal_graph_move_common_layer_scratch_to_device(g, device)) return false;
     DS4_MOVE_GRAPH_TENSOR(g, device, prefill_tokens);
     DS4_MOVE_GRAPH_TENSOR(g, device, batch_cur_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_next_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_flat_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_hc_mix);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_hc_split);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_qr);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_qr_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_q);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_kv_raw);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_kv);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_comp_kv);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_comp_sc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_indexer_q);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_indexer_weights);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_heads);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_low);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_attn_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_group_tmp);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_low_tmp);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_after_attn_hc);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_cur);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_norm);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_gate);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_up);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_mid);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_shared_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_logits);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_probs);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_selected);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_router_weights);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_gate);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_up);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_mid);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_down);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_routed_out);
-    DS4_MOVE_GRAPH_TENSOR(g, device, batch_ffn_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_next_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_flat_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_hc_mix);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_hc_split);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_attn_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_attn_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_qr);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_qr_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_q);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_kv_raw);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_kv);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_comp_kv);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_comp_sc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_indexer_q);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_indexer_weights);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_heads);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_attn_low);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_attn_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_group_tmp);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_low_tmp);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_after_attn_hc);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_ffn_cur);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_ffn_norm);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_shared_gate);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_shared_up);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_shared_mid);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_shared_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_router_logits);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_router_probs);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_router_selected);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_router_weights);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_routed_gate);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_routed_up);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_routed_mid);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_routed_down);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_routed_out);
+    DS4_PLACE_GRAPH_SCRATCH(g, device, batch_ffn_out);
     return ds4_gpu_set_current_device(device) != 0;
 }
 
@@ -11729,7 +11759,9 @@ static bool metal_graph_encode_token_raw_swa(
         if (end != split_env && v <= DS4_N_LAYER) split_after_layers = (uint32_t)v;
     }
 
+    const bool decode_layer_profile = getenv("DS4_METAL_DECODE_LAYER_PROFILE") != NULL;
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        const double t_layer0 = decode_layer_profile ? now_sec() : 0.0;
         ok = metal_graph_prepare_decode_layer_device(g, il);
         if (ok) ok = metal_graph_encode_decode_layer(g,
                                              model,
@@ -11752,11 +11784,27 @@ static bool metal_graph_encode_token_raw_swa(
         if (ok && !layer_placement && allow_split_flush && split_after_layers != 0 && il + 1u == split_after_layers) {
             ok = ds4_gpu_flush_commands() != 0;
         }
+        if (ok && decode_layer_profile) {
+            const double t_layer1 = now_sec();
+            fprintf(stderr,
+                    "ds4: metal decode layer %u device=%d total=%.3f ms\n",
+                    il,
+                    ds4_gpu_layer_owner(il),
+                    (t_layer1 - t_layer0) * 1000.0);
+        }
     }
 
     if (ok && need_logits) {
+        const double t_head0 = decode_layer_profile ? now_sec() : 0.0;
         ok = metal_graph_prepare_output_root_device(g);
         if (ok) ok = metal_graph_encode_output_head(g, model, weights, weights->output->dim[1]);
+        if (ok && decode_layer_profile) {
+            const double t_head1 = now_sec();
+            fprintf(stderr,
+                    "ds4: metal decode output_head device=%d total=%.3f ms\n",
+                    ds4_gpu_tensor_device(g->logits),
+                    (t_head1 - t_head0) * 1000.0);
+        }
     }
     return ok;
 }
@@ -18301,6 +18349,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
             return 1;
         }
         ds4_gpu_set_quality(e->quality);
+        ds4_gpu_set_layer_count((uint32_t)DS4_N_LAYER);
         (void)ds4_gpu_set_model_fd(e->model.fd);
         if (!ds4_gpu_set_model_map_range(e->model.map,
                                            e->model.size,

@@ -128,6 +128,7 @@ static int g_quality_mode;
 static ds4_cuda_mesh g_mesh;
 static uint32_t g_cuda_layer_count = 43u;
 static int g_cuda_layer_plan_logged;
+static int g_cuda_layer_split_invalid_logged;
 
 struct cuda_model_range {
     int device;
@@ -710,6 +711,11 @@ static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_
     if (g_quality_mode) return 0;
     if (g_q8_f16_disabled_after_oom) return 0;
     if (getenv("DS4_CUDA_NO_Q8_F16_CACHE") != NULL) return 0;
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    if (plan && strcmp(plan, "layer") == 0 && g_mesh.ndev > 1 &&
+        getenv("DS4_CUDA_LAYER_ALLOW_Q8_F16_CACHE") == NULL) {
+        return 0;
+    }
     if (cuda_q8_f16_cache_limit_bytes() == 0) return 0;
     if (getenv("DS4_CUDA_Q8_F16_ALL") != NULL) return 1;
     if (!label) return 0;
@@ -1178,9 +1184,32 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
         char *end = NULL;
         unsigned long long v = strtoull(env, &end, 10);
         if (end != env) gb = (uint64_t)v;
+        if (gb == 0) return UINT64_MAX;
+        return gb * 1073741824ull;
     }
-    if (gb == 0) return UINT64_MAX;
-    return gb * 1073741824ull;
+
+    const char *plan = getenv("DS4_CUDA_PLAN");
+    if (plan && strcmp(plan, "layer") == 0) return UINT64_MAX;
+
+    size_t free_b = 0;
+    size_t total_b = 0;
+    cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return UINT64_MAX;
+    }
+    const uint64_t gib = 1073741824ull;
+    uint64_t reserve_gb = 12u;
+    const char *reserve_env = getenv("DS4_CUDA_WEIGHT_CACHE_RESERVE_GB");
+    if (reserve_env && reserve_env[0]) {
+        char *end = NULL;
+        unsigned long long v = strtoull(reserve_env, &end, 10);
+        if (end != reserve_env) reserve_gb = (uint64_t)v;
+    }
+    const uint64_t reserve = reserve_gb * gib;
+    const uint64_t total = (uint64_t)total_b;
+    if (total <= reserve + gib) return gib;
+    return total - reserve;
 }
 
 static uint64_t cuda_model_arena_chunk_bytes(uint64_t need) {
@@ -1859,6 +1888,8 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                        "tensor copy");
     }
     if (!cuda_mesh_stage_alloc(bytes)) return 0;
+    const int copy_profile = getenv("DS4_CUDA_COPY_PROFILE") != NULL;
+    const double t0 = copy_profile ? cuda_wall_sec() : 0.0;
     if (!cuda_mesh_set_device(src_dev, "tensor copy source device")) return 0;
     if (!cuda_ok(cudaMemcpy(g_mesh.host_stage,
                             (const char *)src->ptr + src_offset,
@@ -1868,11 +1899,21 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
         return 0;
     }
     if (!cuda_mesh_set_device(dst_dev, "tensor copy destination device")) return 0;
-    return cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
-                              g_mesh.host_stage,
-                              (size_t)bytes,
-                              cudaMemcpyHostToDevice),
-                   "tensor cross-device stage write");
+    const int ok = cuda_ok(cudaMemcpy((char *)dst->ptr + dst_offset,
+                                      g_mesh.host_stage,
+                                      (size_t)bytes,
+                                      cudaMemcpyHostToDevice),
+                           "tensor cross-device stage write");
+    if (copy_profile && ok) {
+        const double t1 = cuda_wall_sec();
+        fprintf(stderr,
+                "ds4: CUDA cross-device tensor copy logical %d->%d %.2f MiB %.3f ms\n",
+                src_dev,
+                dst_dev,
+                (double)bytes / 1048576.0,
+                (t1 - t0) * 1000.0);
+    }
+    return ok;
 }
 
 extern "C" int ds4_gpu_begin_commands(void) { return 1; }
@@ -1920,46 +1961,30 @@ extern "C" int ds4_gpu_release_transient_weight_cache(void) {
     return 1;
 }
 
-static uint64_t cuda_env_gib(const char *name, uint64_t fallback) {
-    const char *s = getenv(name);
-    if (!s || !s[0]) return fallback;
+static int cuda_layer_owner_forced_split(uint32_t layer_index, uint32_t n_layer, int *owner) {
+    const char *split_env = getenv("DS4_CUDA_LAYER_SPLIT");
+    if (!split_env || !split_env[0]) return 0;
     char *end = NULL;
-    unsigned long long v = strtoull(s, &end, 10);
-    return end != s ? (uint64_t)v : fallback;
-}
-
-static uint64_t cuda_layer_effective_mem(int d) {
-    uint64_t mem = (uint64_t)g_mesh.dev[d].prop.totalGlobalMem;
-    const uint64_t gib = 1073741824ull;
-    const uint64_t reserve = cuda_env_gib("DS4_CUDA_LAYER_RESERVE_GB", 4u) * gib;
-    const uint64_t root_reserve = cuda_env_gib("DS4_CUDA_LAYER_ROOT_RESERVE_GB", 12u) * gib;
-    uint64_t total_reserve = reserve;
-    if (d == cuda_mesh_root()) total_reserve += root_reserve;
-    if (mem <= total_reserve + gib) return gib;
-    return mem - total_reserve;
-}
-
-static int cuda_layer_owner_weighted(uint32_t layer_index, uint32_t n_layer) {
-    if (g_mesh.ndev <= 1) return cuda_mesh_root();
-    uint64_t total = 0;
-    for (int d = 0; d < g_mesh.ndev; d++) {
-        total += cuda_layer_effective_mem(d);
+    unsigned long split = strtoul(split_env, &end, 10);
+    if (end == split_env || *end != '\0' || g_mesh.ndev != 2) {
+        if (!g_cuda_layer_split_invalid_logged) {
+            fprintf(stderr,
+                    "ds4: ignoring DS4_CUDA_LAYER_SPLIT=%s; expected an integer with exactly two CUDA devices\n",
+                    split_env);
+            g_cuda_layer_split_invalid_logged = 1;
+        }
+        return 0;
     }
-    if (total == 0) return cuda_mesh_root();
-    uint64_t cumulative = 0;
-    for (int d = 0; d < g_mesh.ndev; d++) {
-        cumulative += cuda_layer_effective_mem(d) * (uint64_t)n_layer;
-        uint32_t last_excl = (uint32_t)((cumulative + total - 1u) / total);
-        if (last_excl > n_layer) last_excl = n_layer;
-        if (layer_index < last_excl) return d;
-    }
-    return g_mesh.ndev - 1;
+    if (split > (unsigned long)n_layer) split = (unsigned long)n_layer;
+    *owner = layer_index < (uint32_t)split ? 0 : 1;
+    return 1;
 }
 
 extern "C" void ds4_gpu_set_layer_count(uint32_t n_layer) {
     if (n_layer == 0) return;
     g_cuda_layer_count = n_layer;
     g_cuda_layer_plan_logged = 0;
+    g_cuda_layer_split_invalid_logged = 0;
 }
 
 extern "C" int ds4_gpu_layer_owner(uint32_t layer_index) {
@@ -1970,15 +1995,27 @@ extern "C" int ds4_gpu_layer_owner(uint32_t layer_index) {
     const uint32_t n_layer = g_cuda_layer_count ? g_cuda_layer_count : 43u;
     uint32_t il = layer_index;
     if (il >= n_layer) il = n_layer - 1u;
-    int owner = cuda_layer_owner_weighted(il, n_layer);
+    int owner = 0;
+    if (!cuda_layer_owner_forced_split(il, n_layer, &owner)) owner = cuda_mesh_root();
     if (!g_cuda_layer_plan_logged && layer_index == 0) {
         fprintf(stderr, "ds4: CUDA layer placement plan for %u layers across %d devices:\n",
                 n_layer, g_mesh.ndev);
+        fprintf(stderr, "ds4:   root logical %d physical %d\n",
+                cuda_mesh_root(),
+                g_mesh.dev[cuda_mesh_root()].physical_id);
+        const char *split_env = getenv("DS4_CUDA_LAYER_SPLIT");
+        if (split_env && split_env[0] && g_mesh.ndev == 2) {
+            fprintf(stderr, "ds4:   forced split DS4_CUDA_LAYER_SPLIT=%s\n", split_env);
+        } else {
+            fprintf(stderr, "ds4:   no layer split configured; all layers run on root\n");
+        }
         for (int d = 0; d < g_mesh.ndev; d++) {
             uint32_t first = n_layer;
             uint32_t last_excl = 0;
             for (uint32_t l = 0; l < n_layer; l++) {
-                if (cuda_layer_owner_weighted(l, n_layer) == d) {
+                int l_owner = 0;
+                if (!cuda_layer_owner_forced_split(l, n_layer, &l_owner)) l_owner = cuda_mesh_root();
+                if (l_owner == d) {
                     if (first == n_layer) first = l;
                     last_excl = l + 1u;
                 }

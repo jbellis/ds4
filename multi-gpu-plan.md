@@ -13,6 +13,8 @@ Target test machine:
 ```sh
 CUDA_DEVICE_ORDER=PCI_BUS_ID
 DS4_CUDA_DEVICES=0,2
+DS4_CUDA_ROOT=2
+DS4_CUDA_LAYER_SPLIT=13
 ```
 
 `CUDA_DEVICE_ORDER=PCI_BUS_ID` is required so CUDA ordinals match `nvidia-smi`
@@ -37,7 +39,8 @@ Implemented so far:
 - Explicit current-device API for layer-owner execution.
 - Decode and prefill graph handoff helpers that move graph scratch to each
   layer owner and copy final HC back to root for logits.
-- Memory-weighted contiguous layer placement with configurable reserves.
+- Explicit contiguous layer placement through `DS4_CUDA_LAYER_SPLIT`, with no
+  implicit auto-split policy.
 - Correctness-first CUDA weight streaming for layer placement when the model
   cannot remain fully resident across the selected GPUs.
 - Sparse routed-expert packing for layer-placement decode and short prefill.
@@ -159,7 +162,9 @@ sed -n '1,33p' tests/test-vectors/official.vec > /tmp/ds4-short-3-official.vec
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_ROOT=2 \
 DS4_CUDA_PLAN=layer \
+DS4_CUDA_LAYER_SPLIT=13 \
 ./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
   --inspect
 ```
@@ -217,7 +222,9 @@ Acceptance after q2-imatrix is available:
 ```sh
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_ROOT=2 \
 DS4_CUDA_PLAN=layer \
+DS4_CUDA_LAYER_SPLIT=13 \
 ./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
   -p "Hello" -n 8
 ```
@@ -317,26 +324,67 @@ Implemented behavior:
   cases: all logits must be finite, the expected token must remain within the
   configured top-k rank, and the observed argmax must stay within the configured
   logit margin.
+- CUDA layer placement is explicit by default. Without
+  `DS4_CUDA_LAYER_SPLIT`, all layers run on the root CUDA device. With exactly
+  two visible devices, `DS4_CUDA_LAYER_SPLIT=N` puts layers `[0,N)` on logical
+  device 0 and the remaining tail on logical device 1. Use `DS4_CUDA_ROOT` to
+  choose the root/output owner.
+- Multi-GPU layer mode disables the optional q8->f16 cache by default. Profiling
+  on the 3090 Ti + RTX PRO 5000 Blackwell box showed that the expanded f16 cache
+  reduced decode throughput by crowding model/expert caches. Set
+  `DS4_CUDA_LAYER_ALLOW_Q8_F16_CACHE=1` only for A/B testing.
+- Device-boundary scratch tensors are now reallocated on the target device
+  without preserving contents; only live hidden-state tensors are copied across
+  the host-staged boundary. `DS4_CUDA_COPY_PROFILE=1` prints those copies.
 
 Current measured result on the test machine:
 
 ```sh
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_ROOT=2 \
 DS4_CUDA_PLAN=layer \
+DS4_CUDA_LAYER_SPLIT=13 \
 DS4_METAL_GRAPH_TOKEN_PROFILE=1 \
 ./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
   -c 128 -p Hello -n 12 --nothink
 ```
 
-Earlier observed after sparse expert caching on a 71-token prompt with the
-sparse prefill threshold covering the prompt:
+Target performance result with the measured explicit split:
 
 ```text
-prefill: 5.77 t/s
-generation on a short `-n 32` run: 3.23 t/s including cold-cache tokens
-warm decode tokens: about 42-80 ms/token in this repeated-token smoke
+Command:
+  CUDA_DEVICE_ORDER=PCI_BUS_ID
+  DS4_CUDA_DEVICES=0,2
+  DS4_CUDA_ROOT=2
+  DS4_CUDA_PLAN=layer
+  DS4_CUDA_LAYER_SPLIT=13
+  ./ds4-bench --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
+    --prompt-file speed-bench/promessi_sposi.txt \
+    --ctx-start 512 --ctx-max 512 --gen-tokens 32
+
+Observed:
+  placement: layers [0,13) on the 3090 Ti, layers [13,43) on the Blackwell root
+  prefill 4.69 t/s
+  decode  1.49 t/s
+
+Comparison target from single Blackwell paging:
+  prefill 3.00 t/s
+  decode  1.44 t/s
 ```
+
+Auto split was removed from the PR path because static layer-byte heuristics did
+not match real CUDA residency. Split selection remains an explicit benchmarked
+choice for now.
+
+An earlier warm run with the same split measured prefill `4.75 t/s` and decode
+`1.67 t/s`.
+
+Final profile sample with `DS4_CUDA_COPY_PROFILE=1` and
+`DS4_METAL_GRAPH_TOKEN_PROFILE=1` at `ctx=512, gen_tokens=4` showed decode
+boundary copies of only `0.06 MiB` each way after prefill. The first decode token
+was cold-cache dominated at about `1172 ms`; subsequent profiled tokens were
+about `647-732 ms`.
 
 Previous correctness-first streaming was about `0.16 t/s` prefill and
 `0.02 t/s` generation on the same q2-imatrix smoke.
@@ -346,16 +394,125 @@ Correctness follow-up on the same machine:
 ```sh
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_ROOT=2 \
 DS4_CUDA_PLAN=layer \
+DS4_CUDA_LAYER_SPLIT=13 \
 DS4_TEST_MODEL=.ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
 DS4_TEST_VECTOR_FILE=/tmp/ds4-short-3-official.vec \
 ./ds4_test --logprob-vectors
 ```
 
-After the cuBLAS stream-ordering fix, default layer-placement behavior (no
-cuBLAS override env) produced `logprob-vectors: OK` for `short_italian_fact`,
-`short_code_completion`, and `short_reasoning_plain`. The code-completion vector
-tolerates only step 1 under CUDA layer mode; observed `C` beat official `c` by
-`1.09848` logits while `c` remained rank 2. The CUDA long-context smoke also
-passed. Decode plus fresh-prefill diagnostics both selected the same alternate
-token for this backend-sensitive vector.
+After the cuBLAS stream-ordering fix, explicit layer placement with
+`DS4_CUDA_LAYER_SPLIT=13` produced `logprob-vectors: OK` for
+`short_italian_fact`, `short_code_completion`, and `short_reasoning_plain`.
+The latest explicit-split run did not print a tolerated mismatch. The
+code-completion vector still has a narrow CUDA layer-placement tolerance for
+step 1 because earlier CUDA layer-placement runs selected `C` while the official
+token `c` remained rank 2. The CUDA long-context smoke also passed. Decode plus
+fresh-prefill diagnostics both selected the same alternate token for this
+backend-sensitive vector during the earlier tolerance investigation.
+
+PR note for the tolerated vector:
+
+```text
+Fixture:
+  tests/test-vectors/official.vec
+  case short_code_completion
+  step 1
+
+Prompt:
+  Complete the C statement with the next exact token only:
+  return snprintf(buf, sizeof(buf), "%d", value
+
+Official continuation prefix:
+  backtick backtick backtick c
+
+CUDA layer-placement continuation prefix:
+  backtick backtick backtick C
+
+Observed CUDA layer-placement top-k:
+  selected token: C
+  official token: c
+  official token rank: 2
+  observed logit margin: 0.531712 to 1.09848 in earlier CUDA layer-placement
+  runs
+```
+
+This is intentionally not a general numerical-equivalence claim. It is a
+quarantined CUDA layer-placement tolerance for one backend-sensitive API vector:
+the full logits must be finite, the official token must be present in top-k with
+rank <= 5, and the observed argmax must beat it by no more than 2 logits.
+Reference paths and all unmarked vector steps still require exact selected-token
+parity. After accepting the tolerated step, the test feeds the official expected
+token so later steps continue validating the official continuation rather than a
+locally drifted branch.
+
+Pre-PR TODOs still open, excluding long-context equivalence:
+
+1. Single-GPU CUDA regression.
+   Run the short official-vector subset on one CUDA device to verify the cuBLAS
+   stream-ordering fix did not regress the normal single-GPU path.
+
+   ```sh
+   CUDA_DEVICE_ORDER=PCI_BUS_ID \
+   DS4_CUDA_DEVICES=0 \
+   DS4_CUDA_PLAN=single \
+   DS4_TEST_MODEL=.ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
+   DS4_TEST_VECTOR_FILE=/tmp/ds4-short-3-official.vec \
+   ./ds4_test --logprob-vectors
+   ```
+
+2. Standard local test suite.
+   `make test CUDA_ARCH=sm_86` was attempted outside the sandbox. It still fails
+   on this machine when run as the default single-GPU CUDA suite because the
+   Flash model does not fit on the Blackwell after startup caching and large
+   test contexts. The two-GPU layer checks below passed; the default test target
+   needs either a CPU/small-model mode or a CUDA test config that opts into layer
+   placement before this can be treated as a clean local gate.
+
+   ```sh
+   make test
+   ```
+
+Original third TODO now closed:
+
+3. Warm-cache performance sanity.
+   This was the third item from the original pre-PR list. It is no longer an
+   open TODO: the explicit split benchmark has been rerun and remains above the
+   single-Blackwell paging baseline. Keep using the explicit split command below
+   for future performance checks.
+
+Completed checks:
+
+- Two-GPU short official-vector subset:
+
+  ```sh
+  CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  DS4_CUDA_DEVICES=0,2 \
+  DS4_CUDA_ROOT=2 \
+  DS4_CUDA_PLAN=layer \
+  DS4_CUDA_LAYER_SPLIT=13 \
+  DS4_TEST_MODEL=.ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
+  DS4_TEST_VECTOR_FILE=/tmp/ds4-short-3-official.vec \
+  ./ds4_test --logprob-vectors
+  ```
+
+  Result: `logprob-vectors: OK`, `ds4 tests: ok`.
+
+- Two-GPU long-context CUDA smoke:
+
+  ```sh
+  CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  DS4_CUDA_DEVICES=0,2 \
+  DS4_CUDA_ROOT=2 \
+  DS4_CUDA_PLAN=layer \
+  DS4_CUDA_LAYER_SPLIT=13 \
+  ./tests/cuda_long_context_smoke
+  ```
+
+  Result: `cuda long-context regression: OK`.
+
+- Warm-cache performance sanity is complete for the target benchmark. The
+  explicit split policy beat the target at `ctx=512, gen_tokens=32`: prefill
+  `4.69 t/s`, decode `1.49 t/s` on the latest run. An earlier warm run measured
+  prefill `4.75 t/s`, decode `1.67 t/s`.

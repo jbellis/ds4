@@ -901,6 +901,7 @@ when cross-building or when you need a known target:
 ```sh
 make cuda CUDA_ARCH=sm_120
 make cuda CUDA_ARCH=native
+make cuda CUDA_ARCHS="sm_86 sm_120"
 ```
 
 For heterogeneous PCIe CUDA systems, layer placement can split DS4 Flash across
@@ -910,17 +911,29 @@ explicit non-contiguous devices. Use PCI bus ordering when matching
 ```sh
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 DS4_CUDA_DEVICES=0,2 \
+DS4_CUDA_ROOT=2 \
 DS4_CUDA_PLAN=layer \
+DS4_CUDA_LAYER_SPLIT=13 \
 ./ds4 --cuda -m .ds4-models/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf \
   -p "Hello" -n 64
 ```
 
 This mode avoids P2P/NCCL assumptions. It uses host-staged layer-boundary
-copies and sparse routed-expert caching for short prefill/decode. Useful knobs:
+copies and sparse routed-expert caching for short prefill/decode. Layer
+placement is explicit: without `DS4_CUDA_LAYER_SPLIT`, all layers run on the
+root CUDA device. With two visible CUDA devices, `DS4_CUDA_LAYER_SPLIT=N` puts
+layers `[0,N)` on logical device 0 and the remaining tail on logical device 1.
+Use `DS4_CUDA_ROOT` to choose the root/output owner.
+
+Useful knobs:
 `DS4_CUDA_SPARSE_MOE_CACHE_MB`, `DS4_CUDA_SPARSE_MOE_CACHE_RESERVE_MB`,
 `DS4_CUDA_MOE_SPARSE_PREFILL_MAX_TOKENS`,
 `DS4_CUDA_MOE_SPARSE_MAX_DENSITY_PCT`, `DS4_CUDA_MOE_NO_SPARSE=1`, and
-`DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1`. Prefill keeps dense layer weights hot
+`DS4_CUDA_LAYER_STREAM_DECODE_WEIGHTS=1`. Multi-GPU layer mode uses q8 kernels
+by default instead of the optional q8->f16 cache because the expanded cache can
+crowd out model/expert caches on heterogeneous RTX systems; set
+`DS4_CUDA_LAYER_ALLOW_Q8_F16_CACHE=1` to restore that cache for benchmarking.
+Prefill keeps dense layer weights hot
 and releases only transient full-MoE ranges by default; set
 `DS4_CUDA_LAYER_FULL_RELEASE_PREFILL_WEIGHTS=1` for the older conservative
 release-all behavior. Unless `DS4_METAL_PREFILL_CHUNK` is set explicitly, CUDA

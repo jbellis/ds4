@@ -23,7 +23,10 @@ CFLAGS += -D_GNU_SOURCE -fno-finite-math-only
 CUDA_HOME ?= /usr/local/cuda
 NVCC ?= $(CUDA_HOME)/bin/nvcc
 CUDA_ARCH ?=
-ifneq ($(strip $(CUDA_ARCH)),)
+CUDA_ARCHS ?=
+ifneq ($(strip $(CUDA_ARCHS)),)
+NVCC_ARCH_FLAGS := $(foreach arch,$(CUDA_ARCHS),-gencode arch=compute_$(patsubst sm_%,%,$(arch)),code=$(arch))
+else ifneq ($(strip $(CUDA_ARCH)),)
 NVCC_ARCH_FLAGS := -arch=$(CUDA_ARCH)
 endif
 NVCCFLAGS ?= -O3 -g -lineinfo --use_fast_math -U_GNU_SOURCE $(NVCC_ARCH_FLAGS) -Xcompiler $(NATIVE_CPU_FLAG) -Xcompiler -pthread
@@ -77,6 +80,7 @@ help:
 	@echo "  make cuda-spark          Build CUDA for DGX Spark / GB10"
 	@echo "  make cuda-generic        Build CUDA for a generic local CUDA GPU"
 	@echo "  make cuda CUDA_ARCH=sm_N Build CUDA with an explicit nvcc -arch value"
+	@echo "  make cuda CUDA_ARCHS='sm_86 sm_120' Build a CUDA fatbin for multiple GPUs"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test                Build and run tests"
 	@echo "  make clean               Remove build outputs"
@@ -88,12 +92,13 @@ cuda-generic:
 	$(MAKE) ds4 ds4-server ds4-bench ds4-eval ds4-agent CUDA_ARCH=native
 
 cuda:
-	@if [ -z "$(strip $(CUDA_ARCH))" ]; then \
+	@if [ -z "$(strip $(CUDA_ARCH)$(CUDA_ARCHS))" ]; then \
 		echo "error: specify CUDA_ARCH, for example: make cuda CUDA_ARCH=sm_120"; \
+		echo "       or CUDA_ARCHS, for example: make cuda CUDA_ARCHS='sm_86 sm_120'"; \
 		echo "       or use make cuda-spark / make cuda-generic"; \
 		exit 2; \
 	fi
-	$(MAKE) ds4 ds4-server ds4-bench ds4-eval ds4-agent CUDA_ARCH="$(CUDA_ARCH)"
+	$(MAKE) ds4 ds4-server ds4-bench ds4-eval ds4-agent CUDA_ARCH="$(CUDA_ARCH)" CUDA_ARCHS="$(CUDA_ARCHS)"
 
 ds4: ds4_cli.o linenoise.o $(CORE_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
